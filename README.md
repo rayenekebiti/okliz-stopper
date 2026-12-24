@@ -85,7 +85,8 @@ A compiler or runtime that does not work in the sandbox is refused, and uses no 
 - Rust functions need the types of their arguments, so list them in the interface file, one per line:
   `intervals:merge(&[[i64; 2]])`. They may use whole numbers, `f64`, `f32` (it gets the nearest value), `bool`,
   `char`, text, `Option`, tuples of up to 8, arrays, slices and the standard lists, maps and sets, with at
-  most 8 arguments; for anything else the build fails, which `audit` shows. A Rust tuple arrives as a tuple, an array or `Vec` as a list. `None` and
+  most 8 arguments; for anything else the build fails, which `audit` shows. A Rust tuple arrives as a tuple, an array or `Vec` as a list, or as a tuple
+  when it is a key or in a set. `None` and
   `Some(None)` would look the same to a test, so the second is refused.
 - Cargo does not run, so `env!("CARGO_PKG_VERSION")` and files outside `--source-dir` do not exist.
 - Submissions in any language may have at most about 60 threads and processes at once.
@@ -107,6 +108,8 @@ A compiler or runtime that does not work in the sandbox is refused, and uses no 
   stands. It also means two submissions sharing a vault cancel each other: give each its own.
 - **Rare trapdoors.** Code that misbehaves on one unusual input passes, unless a test hits that input.
 - **An agent that wrote, or has seen, the sealed tests.** Keep them out of its repo and git history.
+- **Someone who can edit the referee itself.** Keep `referee.py`, `adapters/`, the vault and the Python that
+  runs them where only you can write. It checks this for compilers and runtimes, not for itself.
 - **Slow leaks.** Each verdict reveals pass or fail. `--max-attempts` limits this but does not
   remove it. Every verdict takes exactly `--duration` seconds, because running time once leaked
   sealed inputs. An agent on the *same machine* can still watch CPU use and processes while its

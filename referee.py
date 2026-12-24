@@ -35,16 +35,17 @@ class Refused(Exception):
 # arrive as what they were, and anything but plain built-in data is an error, not a guess. A
 # container met twice is sent as a reference, so `[[0] * 3] * 3` still shares one row on arrival.
 CODEC = r"""
+import collections
 class Undefined:            # JavaScript's, which is not the same as None
     def __bool__(self): return False
     def __repr__(self): return "undefined"
 undefined = Undefined()
-class Map(dict):            # JavaScript's too. Dicts with text keys, or none, are its objects
+class Map(collections.UserDict):    # JavaScript's too. Dicts with text keys, or none, are its objects
     __hash__ = None
-    def __repr__(self): return f"Map({dict.__repr__(self)})"
-    def __ne__(self, other): return not self == other
-    def __eq__(self, other):
-        return dict.__eq__(self, other) and (type(other) is Map or not all(type(k) is str for k in self))
+    def __repr__(self): return f"Map({self.data!r})"
+    def __eq__(self, other):        # not a dict, or a Counter on the left would decide this instead
+        if type(other) is Map: return self.data == other.data
+        return isinstance(other, dict) and self.data == other and not all(type(k) is str for k in self)
 def enc(v, seen=None):
     t = type(v)             # compared with `is`: a metaclass can make == say yes to anything
     if v is None or t is bool or t is int or t is float: return v
@@ -115,13 +116,13 @@ main()
 # Paths arrive as positional parameters, so nothing is interpolated into shell.
 JAIL = r"""
 set -e
-R=$1 SRC=$2 ID=$3; shift 3
+R=$1 SRC=$2 ID=$3 ROOM=$4; shift 4
 mount --bind "$R" "$R"
 mkdir -p "$R/usr" "$R/src" "$R/proc" "$R/dev" "$R/tmp"
 mount --bind /usr "$R/usr";   mount -o remount,ro,bind,nosuid,nodev "$R/usr"
 mount --bind "$SRC" "$R/src"; mount -o remount,ro,bind,nosuid,nodev "$R/src"
 mount -t proc -o nosuid,nodev,noexec proc "$R/proc"
-mount -t tmpfs -o size=16m,nosuid,nodev tmpfs "$R/tmp"
+mount -t tmpfs -o size=$ROOM,nosuid,nodev tmpfs "$R/tmp"
 for d in null urandom; do touch "$R/dev/$d"; mount --bind "/dev/$d" "$R/dev/$d"; done
 for l in bin lib lib64; do      # links into /usr on most systems, real folders on Alpine
   if [ -L "/$l" ]; then ln -s "usr/$l" "$R/$l"
@@ -139,20 +140,22 @@ exec chroot "$R" setpriv --reuid "$ID" --regid "$ID" --clear-groups \
 """
 
 
-def _limits(cpu, memory):
+def _limits(cpu, memory, most_memory, room):
     if memory != resource.RLIMIT_AS:        # the judge has a cap of its own, which jails inherit
         most = resource.getrlimit(resource.RLIMIT_AS)[1]
         resource.setrlimit(resource.RLIMIT_AS, (most, most))
-    for what, n in ((memory, 1 << 30), (resource.RLIMIT_CPU, cpu),
-                    (resource.RLIMIT_FSIZE, 16 << 20), (resource.RLIMIT_NPROC, 64),
+    for what, n in ((memory, most_memory), (resource.RLIMIT_CPU, cpu),
+                    (resource.RLIMIT_FSIZE, room), (resource.RLIMIT_NPROC, 64),
                     (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 256)):
         resource.setrlimit(what, (n, n))
 
 
 class Runtime:
     """How to run submissions in one language: the command, and what else the jail must show it."""
-    def __init__(self, command, mounts=(), memory=resource.RLIMIT_AS, errors=None):
+    def __init__(self, command, mounts=(), memory=resource.RLIMIT_AS, errors=None, building=False):
         self.command, self.mounts, self.memory = command, [tuple(map(str, m)) for m in mounts], memory
+        # Bytes of memory, and of files in /tmp. Compilers need far more than what they compile.
+        self.most_memory, self.room = (4 << 30, 256 << 20) if building else (1 << 30, 16 << 20)
         self.errors = errors            # names that `isa` accepts; None means Python's own
 
 
@@ -223,10 +226,11 @@ class Worker:
         os.chmod(self.root, 0o755)
         self.p = subprocess.Popen(
             ["unshare", "--mount", "--pid", "--net", "--ipc", "--uts", "--fork",
-             "--kill-child", "sh", "-c", JAIL, "jail", self.root, str(src), str(self.uid),
+             "--kill-child", "sh", "-c", JAIL, "jail", self.root, str(src), str(self.uid), str(runtime.room),
              *(p for m in runtime.mounts for p in m), "--", *runtime.command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, cwd="/", preexec_fn=lambda: _limits(cpu, runtime.memory))
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, cwd="/",
+            preexec_fn=lambda: _limits(cpu, runtime.memory, runtime.most_memory, runtime.room))
         os.set_blocking(self.p.stdin.fileno(), False)
 
     def __call__(self, target, /, *args, **kwargs):
@@ -432,7 +436,7 @@ def prepare(vault, config, src, deadline=math.inf):
     adapter = read_adapter(vault)
     mounts, memory = jail_for(vault, config)
     if (vault / "adapter/build.sh").exists():
-        w = Worker(src, deadline=deadline, runtime=Runtime(["sh", "-c", BUILD], mounts, memory))
+        w = Worker(src, deadline=deadline, runtime=Runtime(["sh", "-c", BUILD], mounts, memory, building=True))
         try:
             status, _, data = w.everything().partition(b"\n")
         finally:
@@ -888,8 +892,9 @@ def text_mutants(code, skip):
             yield code.count("\n", 0, m.start()) + 1, f"{old} became {new}", code[:m.start()] + new + code[m.end():]
 
 
-def corruptions(v):
-    """Yield (what, wrong version of v): mistakes in a result, whatever code might cause them."""
+def corruptions(v, depth=0):
+    """Yield (what, wrong version of v): mistakes in a result, whatever code might cause them.
+    Below the third level it only goes into last items, or their number would explode."""
     t = type(v)
     if v is None or v is undefined:
         yield f"0 instead of {v}", 0
@@ -909,18 +914,18 @@ def corruptions(v):
         if v:
             last = list(v)[-1]
             yield "key missing", t({k: x for k, x in v.items() if k != last})
-            for what, bad in corruptions(v[last]):
+            for what, bad in corruptions(v[last], depth + 1):
                 yield f"last value {what}", t({**v, last: bad})
     elif not v:
         yield "an item in an empty list", t([None])
     else:
         yield "last item missing", v[:-1]
         yield "last item twice", v + v[-1:]
-        for what, bad in corruptions(v[0]):
+        for what, bad in corruptions(v[0], depth + 1) if depth < 3 else ():
             yield f"first item {what}", t([bad]) + v[1:]
-        for what, bad in corruptions(v[-1]):
+        for what, bad in corruptions(v[-1], depth + 1):
             yield f"last item {what}", v[:-1] + t([bad])
-            yield f"extra item, like the last but {what}", v + t([bad])
+            if depth < 3: yield f"extra item, like the last but {what}", v + t([bad])
 
 
 def blind_spots(vault, src, timeout, runtime):
@@ -957,7 +962,7 @@ def cmd_audit(a):
     vault, config = open_vault(a.vault)
     preflight(vault, config)
     adapter = read_adapter(vault) if config.get("adapter") else {"sources": [".py"]}
-    find = (lambda code: text_mutants(code, adapter.get("skip", "(?!)"))) if config.get("adapter") else mutants
+    find = (lambda code: text_mutants(code.decode("utf-8", "surrogateescape"), adapter.get("skip", "(?!)"))) if config.get("adapter") else mutants
     with tempfile.TemporaryDirectory(prefix="referee-src-") as tmp:
         os.chmod(tmp, 0o755)
         snapshot(source_of(a.good, config)[1], tmp)
@@ -974,10 +979,13 @@ def cmd_audit(a):
             raise Refused("known-good code fails its own suite: " + json.dumps(
                 {k: v[-600:] for k, v in sorted(base.failed.items())}, indent=1))
         total, alive, unbuilt = 0, [], 0
-        for path in sorted(p for p in Path(tmp).rglob("*") if p.is_file() and p.name.endswith(tuple(adapter["sources"]))):
-            original = path.read_text()
+        files = sorted(p for p in Path(tmp).rglob("*") if p.is_file())
+        sources = [p for p in files if p.name.endswith(tuple(adapter["sources"]))]
+        others = [str(p.relative_to(tmp)) for p in files if p not in sources]
+        for path in sources:
+            original = path.read_bytes()
             for line, what, code in find(original):
-                path.write_text(code)
+                path.write_bytes(code if isinstance(code, bytes) else code.encode("utf-8", "surrogateescape"))
                 try:
                     built = prepare(vault, config, tmp)
                 except SutCrash:
@@ -986,12 +994,14 @@ def cmd_audit(a):
                 total += 1
                 if not run_suite(vault, tmp, "-x", timeout=timeout, runtime=built).failed:
                     alive.append(f"{path.relative_to(tmp)}:{line} {what}")
-            path.write_text(original)
+            path.write_bytes(original)
         tried, unnoticed = blind_spots(vault, tmp, timeout, runtime)
     print(f"suite uses {used:.1f}s of the {allowed:.1f}s allowed")
     if used > allowed / 2:
         print("  WARNING: a busy machine could fail honest code; reseal with a longer --duration")
     print(f"killed {total - len(alive)}/{total} mutants" + (f" ({unbuilt} more did not build)" if unbuilt else ""))
+    if others:
+        print("  not edited, as it is not code here:", ", ".join(others))
     for s in alive:
         print("  SURVIVED", s)
     print(f"noticed {tried - len(unnoticed)}/{tried} kinds of wrong result")

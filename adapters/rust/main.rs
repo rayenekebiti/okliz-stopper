@@ -1,7 +1,7 @@
 // Answers the referee's requests by calling the functions listed in the interface file. It is
 // compiled together with the submission. adapters/README.md describes the protocol.
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::fs::File;
 use std::hash::Hash;
 use std::io::{BufRead, BufReader, Write};
@@ -151,6 +151,8 @@ fn encode(v: &V, out: &mut String) -> Result<(), String> {
 // ------------------------------------------------------------ Rust types
 
 const TWO_NONES: &str = "None and Some(None), or Some(()), would both be None in Python";
+/// Python keys and set items cannot be lists, so there lists become tuples.
+fn key(v: V) -> V { match v { V::Seq('l' | 't', x) => V::Seq('t', x.into_iter().map(key).collect()), v => v } }
 trait In: Clone { fn read(v: V) -> Result<Self, String>; }
 trait Out { fn out(&self) -> V; }
 
@@ -185,6 +187,7 @@ impl<T: In> In for Option<T> { fn read(v: V) -> Result<Self, String> { match v {
 impl<T: In> In for Vec<T> { fn read(v: V) -> Result<Self, String> { match v {
     V::Seq('l' | 't', x) => x.into_iter().map(T::read).collect(), _ => Err("not a list".into()) } } }
 impl<T: In> In for VecDeque<T> { fn read(v: V) -> Result<Self, String> { Vec::read(v).map(Self::from) } }
+impl<T: In> In for LinkedList<T> { fn read(v: V) -> Result<Self, String> { Vec::read(v).map(Self::from_iter) } }
 impl<T: In, const N: usize> In for [T; N] { fn read(v: V) -> Result<Self, String> {
     Vec::<T>::read(v)?.try_into().map_err(|x: Vec<T>| format!("{} items instead of {N}", x.len())) } }
 
@@ -202,6 +205,7 @@ impl<T: Out + ?Sized> Out for Rc<T> { fn out(&self) -> V { (**self).out() } }
 impl<T: Out + ?Sized> Out for Arc<T> { fn out(&self) -> V { (**self).out() } }
 impl<T: Out + ToOwned + ?Sized> Out for Cow<'_, T> { fn out(&self) -> V { (**self).out() } }
 impl<T: Out> Out for VecDeque<T> { fn out(&self) -> V { V::Seq('l', self.iter().map(T::out).collect()) } }
+impl<T: Out> Out for LinkedList<T> { fn out(&self) -> V { V::Seq('l', self.iter().map(T::out).collect()) } }
 impl<T: Out> Out for [T] { fn out(&self) -> V { V::Seq('l', self.iter().map(T::out).collect()) } }
 impl<T: Out> Out for Vec<T> { fn out(&self) -> V { self[..].out() } }
 impl<T: Out, const N: usize> Out for [T; N] { fn out(&self) -> V { self[..].out() } }
@@ -211,13 +215,13 @@ impl<T: Out, E: std::fmt::Display> Out for Result<T, E> { fn out(&self) -> V { m
 macro_rules! sets { ($($t:ident: $($b:path),*;)*) => { $(
     impl<T: In $(+ $b)*> In for $t<T> { fn read(v: V) -> Result<Self, String> { match v {
         V::Seq('s', x) => x.into_iter().map(T::read).collect(), _ => Err("not a set".into()) } } }
-    impl<T: Out> Out for $t<T> { fn out(&self) -> V { V::Seq('s', self.iter().map(T::out).collect()) } }
+    impl<T: Out> Out for $t<T> { fn out(&self) -> V { V::Seq('s', self.iter().map(|x| key(x.out())).collect()) } }
 )* } }
 sets!(HashSet: Eq, Hash; BTreeSet: Ord;);
 macro_rules! maps { ($($t:ident: $($b:path),*;)*) => { $(
     impl<K: In $(+ $b)*, X: In> In for $t<K, X> { fn read(v: V) -> Result<Self, String> { match v {
         V::Map(x) => x.into_iter().map(|(k, x)| Ok((K::read(k)?, X::read(x)?))).collect(), _ => Err("not a dict".into()) } } }
-    impl<K: Out, X: Out> Out for $t<K, X> { fn out(&self) -> V { V::Map(self.iter().map(|(k, x)| (k.out(), x.out())).collect()) } }
+    impl<K: Out, X: Out> Out for $t<K, X> { fn out(&self) -> V { V::Map(self.iter().map(|(k, x)| (key(k.out()), x.out())).collect()) } }
 )* } }
 maps!(HashMap: Eq, Hash; BTreeMap: Ord;);
 
@@ -229,7 +233,7 @@ macro_rules! by_value { ($([$($g:tt)*] $t:ty;)*) => { $(
     impl<'a, $($g)*> Arg<'a> for $t { type Own = $t; fn lend(own: &'a mut $t) -> $t { own.clone() } }
 )* } }
 by_value!([] i8; [] i16; [] i32; [] i64; [] i128; [] isize; [] u8; [] u16; [] u32; [] u64; [] u128; [] usize;
-    [] f64; [] f32; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out] VecDeque<T>; [T: In + Out, const N: usize] [T; N];
+    [] f64; [] f32; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out] VecDeque<T>; [T: In + Out] LinkedList<T>; [T: In + Out, const N: usize] [T; N];
     [T: In + Out + Eq + Hash] HashSet<T>; [T: In + Out + Ord] BTreeSet<T>;
     [K: In + Out + Eq + Hash, X: In + Out] HashMap<K, X>; [K: In + Out + Ord, X: In + Out] BTreeMap<K, X>;
     [A: In + Out, B: In + Out] (A, B); [A: In + Out, B: In + Out, C: In + Out] (A, B, C););

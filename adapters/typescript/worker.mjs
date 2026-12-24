@@ -1,8 +1,9 @@
 // Answers the referee's requests by calling TypeScript or JavaScript modules in /src. Node removes
 // the types and does not check them. adapters/README.md describes the protocol.
 import fs from "node:fs";
-import { registerHooks } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { types } from "node:util";
 
 const ENDINGS = [".ts", ".mts", ".js", ".mjs"];
 class Unusable extends Error {}         // our problem or a broken promise, never an answer
@@ -16,7 +17,8 @@ registerHooks({
       const path = fileURLToPath(new URL(name, context.parentURL));
       if (!isFile(path))
         for (const stem of [path.replace(/\.(m?)js$/, ""), `${path}/index`])
-          for (const end of ENDINGS) if (isFile(stem + end)) return next(pathToFileURL(stem + end).href, context);
+          for (const end of ENDINGS) if (isFile(stem + end))
+            return next(context.conditions.includes("require") ? stem + end : pathToFileURL(stem + end).href, context);
     }
     return next(name, context);
   },
@@ -126,12 +128,15 @@ function describe(e) {
   return [real ?? `custom.${e.constructor?.name}`, message, parents];
 }
 
+const require = createRequire(import.meta.url);
 async function find(target) {
   const [, name, path] = /^([^:]+):([^:]+)$/.exec(target) ?? [];
   const file = ENDINGS.map((end) => `/src/${name}${end}`).find((f) => fs.existsSync(f));
   if (!file) throw new Unusable(`there is no module ${name}`);
   let owner, found = await import(pathToFileURL(file).href);
-  for (const part of path.split(".")) [owner, found] = [found, found?.[part]];
+  const common = require.cache[file]?.exports;
+  if (common && !types.isModuleNamespaceObject(common)) owner = found = common;     // as m.f() after require
+  for (const part of path.split(".")) [owner, found] = [types.isModuleNamespaceObject(found) ? undefined : found, found?.[part]];
   if (typeof found !== "function") throw new Unusable(`${name} exports no function ${path}`);
   return (args) => Reflect.apply(found, owner, args);
 }

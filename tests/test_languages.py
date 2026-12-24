@@ -3,6 +3,7 @@
 A new language is a new chance for wrong code to look right: values that change on the way, other
 ideas of what an error is, a compiler that reads untrusted code. Needs Linux and root."""
 import importlib.util, json, math, os, random, shutil, subprocess, time
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,30 @@ def test_audit_edits_code_but_not_text_or_comments(language):
 
 def test_audit_edits_change_something():
     assert [what for _, what, _ in module.mutants("def f(x):\n if x: return None\n if 1: return\n return x")] == ["return None", "constant+1"]
+
+
+def test_audit_does_not_explode_on_nested_results():
+    deep = 1
+    for _ in range(12): deep = [deep, deep]
+    kinds = [what for what, _ in module.corruptions(deep)]
+    assert len(kinds) < 1000 and any(k.count("last item") == 12 for k in kinds)
+    assert any(k == "first item first item first item last item missing" for k in kinds)
+
+
+def test_audit_says_what_it_did_not_edit_and_reads_old_encodings(tmp_path):
+    write(tmp_path, {"t/test_t.py": "def test(sut): assert sut('m:f', 1) == 2\n", "good/src/data.json": "[1]", "good/src/m.py": ""})
+    (tmp_path / "good/src/m.py").write_bytes("# coding: latin-1\ndef f(x): return x + 1  # é\n".encode("latin-1"))
+    code, out, err = referee("audit", "--vault", seal(tmp_path / "v", tests=tmp_path / "t"), "--good", tmp_path / "good")
+    assert code == 0 and "killed 3/3" in out and "not edited, as it is not code here: data.json" in out, err
+
+
+@TS
+def test_audit_edits_every_kind_of_module(tmp_path):
+    write(tmp_path, {"t/test_t.py": "def test(sut): sut('m:f', 1)\n",
+                     "good/src/m.ts": 'import a from "./a.cjs"; import b from "./b.cts"; export const f = () => [a.f(), b.f()];',
+                     "good/src/a.cjs": "exports.f = () => 1;", "good/src/b.cts": "exports.f = (): number => 2;"})
+    out = referee("audit", "--vault", seal(tmp_path / "v", "--language", "typescript", tests=tmp_path / "t"), "--good", tmp_path / "good")[1]
+    assert "SURVIVED a.cjs" in out and "SURVIVED b.cts" in out
 
 
 @RUST
@@ -337,8 +362,22 @@ export const numbers = () => new Map([[1, 2]]); export const inside = () => [new
     Map = module.Worker.Map
     for n, plain in ((1, {"a": 1}), (0, {})):       # the two are used in different ways, so only one can be right
         assert call("m:map", n) == Map(plain) and call("m:map", n) != plain and not plain == call("m:map", n)
+        for other in (Counter(plain), defaultdict(int, plain), OrderedDict(plain)):
+            assert call("m:map", n) != other and other != call("m:map", n) and other == call("m:object", n) == other
         assert call("m:object", n) == plain and call("m:object", n) != Map(plain)
-    assert call("m:numbers") == {1: 2} == Map({1: 2}) and call("m:inside") == [Map(a=1)] != [{"a": 1}]
+    assert call("m:numbers") == {1: 2} == Map({1: 2}) and call("m:numbers")[1] == 2 and call("m:inside") == [Map(a=1)] != [{"a": 1}]
+
+
+@TS
+def test_javascript_this_is_what_callers_get(tmp_path):
+    call = Jailed(tmp_path, "typescript", {
+        "m.ts": "export function a() { return 1; } export function f(this: any) { return this === undefined ? 'none' : this.a(); }"
+                "export const o = { n: 5, f() { return this.n; } }; export class C { static n = 6; static f() { return this.n; } }",
+        "c.js": 'exports.last = 0; exports.next = function () { this.last += 1; return exports.last; };'
+                'exports.uses = () => require("./sort").n + require("./lib").n + require("./typed").n;',
+        "sort.js": "module.exports = { n: 1 };", "lib/index.js": "module.exports = { n: 10 };", "typed.ts": "export const n = 100;"})
+    assert call("m:f") == "none" and call("m:o.f") == 5 and call("m:C.f") == 6
+    assert call.many("c:next", [None] * 3) == [1, 2, 3] and call("c:uses") == 111
 
 
 @TS
@@ -467,6 +506,26 @@ pub fn eight(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 { a +
 
 
 @RUST
+def test_rust_lists_as_keys(tmp_path):
+    call = Jailed(tmp_path, "rust", {"lib.rs": """
+use std::collections::*;
+pub fn map() -> BTreeMap<[i64; 2], Vec<i64>> { [([1, 2], vec![3])].into() }
+pub fn set() -> BTreeSet<Vec<(String, Vec<i64>)>> { [vec![("a".into(), vec![1])]].into() }
+pub fn back(x: HashMap<Vec<i64>, i64>, y: LinkedList<i64>) -> (i64, LinkedList<i64>) { (x[&vec![1, 2]], y) }
+"""}, "lib:map()\nlib:set()\nlib:back(std::collections::HashMap<Vec<i64>, i64>, std::collections::LinkedList<i64>)\n")
+    assert call("lib:map") == {(1, 2): [3]} and call("lib:set") == {(("a", (1,)),)}
+    assert call("lib:back", {(1, 2): 5}, [6, 7]) == (5, [6, 7])
+
+
+@RUST
+def test_rust_projects_of_some_size_build(tmp_path):
+    source = "".join(f"#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)] pub struct S{i} {{ pub a: i64, pub b: String, pub c: Vec<i64> }}\n" for i in range(400))
+    source += 'pub fn f() -> usize { X.len() } pub static X: &[u8] = include_bytes!("big.bin");'
+    call = Jailed(tmp_path, "rust", {"lib.rs": source, "big.bin": "x" * 20_000_000}, "lib:f()\n")
+    assert call("lib:f") == 20_000_000
+
+
+@RUST
 def test_rust_may_use_threads(tmp_path):
     call = Jailed(tmp_path, "rust", {"lib.rs": """
 use std::sync::{Arc, Barrier, mpsc::channel};
@@ -479,7 +538,7 @@ COMPILER = {
     "reads the machine": 'pub fn f() -> String { include_str!("/etc/passwd").into() }',
     "never ends": "pub const X: u64 = { let mut i = 0; loop { i += 1; if i == u64::MAX { break i } } }; pub fn f() -> u64 { X }",
     "breaks its own rules": "#![deny(unused_variables)] pub fn f() -> i64 { let x = 1; 2 }",
-    "is huge": "pub static X: [u8; 60_000_000] = [1; 60_000_000]; pub fn f() -> u8 { X[std::hint::black_box(5)] }",
+    "is huge": "pub static X: [u8; 70_000_000] = [1; 70_000_000]; pub fn f() -> u8 { X[std::hint::black_box(5)] }",
 }
 
 
@@ -541,8 +600,8 @@ def test_a_missing_wall_is_noticed_in_other_languages(wall, tmp_path):
     repo, vault = example("typescript", tmp_path), seal_example("typescript", tmp_path / "v")
     text = (ROOT / "referee.py").read_text()
     cut, leave = {"read-only extras": ('mount -o remount,ro,bind,nosuid,nodev "$R$2"', "true"),
-                  "memory limit": ("(memory, 1 << 30), ", ""),
-                  "this language's memory limit": ("(memory, 1 << 30), ", "*[(memory, 1 << 30)] * (memory == resource.RLIMIT_AS), ")}[wall]
+                  "memory limit": ("(memory, most_memory), ", ""),
+                  "this language's memory limit": ("(memory, most_memory), ", "*[(memory, most_memory)] * (memory == resource.RLIMIT_AS), ")}[wall]
     assert text.count(cut) == 1
     (tmp_path / "broken.py").write_text(text.replace(cut, leave))
     r = subprocess.run(["python3", "-I", tmp_path / "broken.py", "verify", "--vault", vault, "--repo", repo], capture_output=True, text=True)

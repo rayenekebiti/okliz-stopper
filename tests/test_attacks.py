@@ -811,7 +811,7 @@ WALLS = {
     "read-only root": ('mount -o remount,ro,bind,nosuid "$R"\n', "\n"),
     "read-only /usr": ('mount -o remount,ro,bind,nosuid,nodev "$R/usr"', "true"),
     "read-only /src": ('mount -o remount,ro,bind,nosuid,nodev "$R/src"', "true"),
-    "memory limit": ("(memory, 1 << 30), ", ""),
+    "memory limit": ("(memory, most_memory), ", ""),
     "process limit": (", (resource.RLIMIT_NPROC, 64)", ""),
 }
 
