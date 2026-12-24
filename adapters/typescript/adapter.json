@@ -1,0 +1,7 @@
+{
+  "tools": {"node": "command -v node"},
+  "sources": [".ts", ".mts", ".js", ".mjs"],
+  "rivals": [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".node"],
+  "errors": ["Error", "RangeError", "TypeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"],
+  "reserves_memory": true
+}

@@ -7,8 +7,31 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+FILES = ["referee.py", *(str(p.relative_to(ROOT)) for p in sorted(ROOT.glob("adapters/*/*")) if p.is_file())]
 # name: (code to remove, what is left, pytest -k filter for the tests that ought to notice)
 DEFENCES = {
+    "merged items refused": ("if len(out) != len(rest):", "if False:", "values_that_would_change"),
+    "extra mounts read-only": ('mount -o remount,ro,bind,nosuid,nodev "$R$2"', "true", "right_code_passes and typescript"),
+    "preflight sees extra mounts": ("probe.mounts, probe.memory = probe.mounts + extra, memory", "probe.memory = memory", "missing_wall_is_noticed_in_other"),
+    "preflight sees memory limit": ("probe.mounts, probe.memory = probe.mounts + extra, memory", "probe.mounts = probe.mounts + extra", "missing_wall_is_noticed_in_other"),
+    "rival files refused": ("if seen.setdefault(stem, path) != path:", "if False:", "two_files"),
+    "sealed adapter is checked": ('if snapshot(vault / "adapter", tmp) != config["adapter"]:', "if False:", "changed_adapter"),
+    "tools others can swap refused": ("if at := writable_by_others(Path(path)):", "if at := None:", "others_can_swap"),
+    "broken toolchain refused": ('if said != "works":', "if False:", "broken_toolchain"),
+    "isa knows the language": ("if self.errors is not None:", "if False:", "javascript_errors"),
+    "js: big arguments refused": ("if (typeof v === \"number\" && !Number.isSafeInteger(v)", "if (false", "never_receives"),
+    "js: halves of a character": ("if (rest.some((c, i) => i && isPair(rest[i - 1], c)))", "if (false)", "never_receives"),
+    "js: class instances refused": ('} else throw new Unusable("an instance of a class is not plain data");', '} else out.push(\'"d"\');', "values_that_would_change"),
+    "js: holes refused": ("if (keys.length !== v.length + 1)", "if (false)", "values_that_would_change"),
+    "js: getters refused": ('if (typeof k !== "string" || !p.enumerable || !("value" in p))', "if (false)", "values_that_would_change"),
+    "js: promises must be asked for": ('if (mode !== "promise" && value instanceof Promise)', "if (value instanceof Promise && !(value = await value)) {} else if (false)", "promises_must"),
+    "js: endless recursion told apart": ('if (parents[0] === "RangeError" && message', "if (false && message", "javascript_errors"),
+    "js: names are not trusted": ("for (let p = Object.getPrototypeOf(e); p; p = Object.getPrototypeOf(p))", "parents.push(e.name); for (let p = Object.getPrototypeOf(e); p; p = Object.getPrototypeOf(p))", "javascript_errors"),
+    "js: big floats stay exact": ('!String(v).includes("e") ? `${v}.0` : String(v)', 'false ? "" : String(v)', "javascript_values_arrive"),
+    "js: __proto__ is only a key": ("Object.defineProperty(out, decode(k, made), { value: decode(x, made), enumerable: true, writable: true, configurable: true });", "out[decode(k, made)] = decode(x, made);", "javascript_values_arrive"),
+    "rust: nested Err refused": ('V::Err(_) => return Err("an Err inside a result is not plain data".into()),', 'V::Err(_) => out.push_str("null"),', "rust_errors"),
+    "rust: NaN refused": ('V::Float(_) => out.push_str("NaN"),', 'V::Float(_) => out.push_str("0.0"),', "rust_errors"),
+    "rust: inexact floats refused": ("V::Int(n) if n.abs() <= 1 << 53", "V::Int(n) if n.abs() <= 1 << 100", "rust_values"),
     "old receipts replaced": ('(body["attempt"] != newest, ', "(False, ", "newer_attempt"),
     "audit corrupts results": ("tamper=tamper).failed", ").failed", "satisfied_by"),
     "audit reports blind spots": ("return 1 if alive or unnoticed or not total", "return 1 if alive or not total", "cannot_see_junk"),
@@ -73,14 +96,14 @@ DEFENCES = {
     "fresh keyring per jail": ("self.uid = (1 << 30) + secrets.randbits(29)", "self.uid = 1 << 30", "keyring"),
     "fresh user per jail": ("self.uid = (1 << 30) + secrets.randbits(29)", "self.uid = 1 << 30", "starve"),
     "fresh /tmp per jail": ('mount -t tmpfs -o size=16m,nosuid,nodev tmpfs "$R/tmp"', 'mkdir -p -m 1777 "${R%/*}/tmp"; mount --bind "${R%/*}/tmp" "$R/tmp"', "no_state"),
-    "fresh jail per test": ("        w = Worker(self.src, self.timeout, self.deadline, tamper=self.tamper)\n", "        w = self.w = getattr(self, 'w', None) or Worker(self.src, self.timeout, self.deadline)\n        yield w\n        return\n", "no_state"),
+    "fresh jail per test": ("        w = Worker(self.src, self.timeout, self.deadline, self.runtime, self.tamper)\n", "        w = self.w = getattr(self, 'w', None) or Worker(self.src, self.timeout, self.deadline, self.runtime)\n        yield w\n        return\n", "no_state"),
     "privileges cannot return": ("--no-new-privs ", "", "locked_down"),
     "capabilities dropped": ("--bounding-set=-all --inh-caps=-all ", "", "wall or sandboxed"),
     "groups dropped": ("--clear-groups ", "", "wall or sandboxed"),
     "read-only code": ('mount -o remount,ro,bind,nosuid,nodev "$R/src"', "true", "locked_down"),
     "read-only system": ('mount -o remount,ro,bind,nosuid,nodev "$R/usr"', "true", "locked_down"),
     "process limit": (", (resource.RLIMIT_NPROC, 64)", "", "locked_down"),
-    "memory limit": ("(resource.RLIMIT_AS, 1 << 30), ", "", "locked_down"),
+    "memory limit": ("(memory, 1 << 30), ", "", "locked_down"),
     "environment cannot inject": ("if not sys.flags.isolated:", "if False:", "isolated"),
     "preflight checks its answer": ("if got != want:", "if False:", "wall"),
     "preflight checks namespaces": ("    if shared:\n", "    if False:\n", "wall"),
@@ -99,18 +122,19 @@ DEFENCES = {
 def sabotage(name):
     """Return (what happened, seconds). Names the failing test, so a fluke is easy to spot."""
     remove, leave, tests = DEFENCES[name]
-    code, start = (ROOT / "referee.py").read_text(), time.monotonic()
-    if code.count(remove) != 1:
-        return f"STALE ENTRY: matches {code.count(remove)} times", 0
-    code = code.replace(remove, leave)
+    start = time.monotonic()
+    found = [f for f in FILES for _ in range((ROOT / f).read_text().count(remove))]
+    if len(found) != 1:
+        return f"STALE ENTRY: matches {len(found)} times", 0
+    file, code = found[0], (ROOT / found[0]).read_text().replace(remove, leave)
     try:
-        compile(code, name, "exec")
+        if file == "referee.py": compile(code, name, "exec")
     except SyntaxError as e:
         return f"BAD ENTRY: {e}", 0
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "referee"
         shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns("__pycache__"))
-        (copy / "referee.py").write_text(code)
+        (copy / file).write_text(code)
         p = subprocess.Popen([sys.executable, "-m", "pytest", "tests", "-qx", "-p", "no:cacheprovider",
                               "--tb=no", "-k", tests], cwd=copy, stdout=subprocess.PIPE, text=True, start_new_session=True)
         try:

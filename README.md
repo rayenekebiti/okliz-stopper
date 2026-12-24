@@ -1,6 +1,7 @@
 # referee
 
-Judges agent-written Python without letting that code near the verdict.
+Judges agent-written code without letting that code near the verdict. Python, TypeScript, JavaScript and
+Rust work out of the box; [an adapter](adapters/README.md) of about 20 lines adds any other language.
 
 **Rule:** the process that decides pass/fail never executes agent code. Agent code runs in a
 jailed worker (no network, no privileges, read-only files, no view of the tests) and can only send
@@ -8,7 +9,8 @@ back JSON. Tests, expected values and the signing key stay in the judge.
 
 ## Use
 
-Linux, root, Python 3 with pytest. The agent must run as a different user, or on another machine.
+Linux with util-linux, root, Python 3.10 or later with pytest. In a container that means `--privileged`;
+where the sandbox cannot be built, `verify` refuses to judge. The agent must run as a different user, or on another machine.
 
 ```sh
 sudo python3 -I referee.py seal   --vault /var/lib/referee/v1 --tests path/to/sealed-tests
@@ -47,6 +49,34 @@ Honest code must finish the whole suite within 80% of `--duration` (default 30 s
 much it uses. Code or tests that run over are a fail, at the same moment as any other verdict.
 `--repo` and `--export` must be real paths, not links. Submissions holding links, `__pycache__` or compiled files are refused, so remove those first.
 
+## Other languages
+
+Sealed tests stay in Python whatever the agent writes, so the judge never changes. Name the language
+when sealing; the other commands remember it.
+
+```sh
+sudo python3 -I referee.py seal --vault V --tests examples/typescript/sealed --language typescript
+sudo python3 -I referee.py seal --vault V --tests examples/rust/sealed --language rust --interface examples/rust/interface
+```
+
+If `sudo` hides your compiler, add `--tool node=/path/to/node` or `--tool rust="$(rustc --print sysroot)"`.
+A compiler or runtime that does not work in the sandbox is refused, and uses no attempt.
+
+| | TypeScript, JavaScript | Rust |
+|---|---|---|
+| Needs | Node 22.15 or later | `rustc` and a C linker (`cc`) |
+| `"intervals:merge"` means | `merge` exported by `src/intervals.ts` | `intervals::merge`, reached from `src/lib.rs` |
+| Errors, for `isa` | `RangeError`, `TypeError`, ... | `Err` (its `E` needs `Display`), `panic` |
+| Imports | relative files, no npm packages | the standard library, no crates |
+| Not judged | types: Node removes them unchecked, so also run `tsc` | `Cargo.toml`, features; edition is 2024 |
+| Runs as | the source, in Node: a bundler's output may differ | a release build: overflow wraps |
+
+- JavaScript has one kind of number: `2.0` arrives as `2`, and whole numbers past 2**53 cannot be sent.
+  Tuples arrive as lists. Async functions need `sut.promised("m:f", x)`.
+- Rust functions need the types of their arguments, so list them in the interface file, one per line:
+  `intervals:merge(&[[i64; 2]])`. A Rust tuple arrives as a tuple, an array or `Vec` as a list.
+- `audit` cannot parse these languages, so its edits to the code are cruder. Expect a few harmless survivors.
+
 **Never `import` agent code in a sealed test.** That puts it back inside the judge.
 
 ## What it does not stop
@@ -83,11 +113,11 @@ much it uses. Code or tests that run over are a fail, at the same moment as any 
 - **File systems that ignore case.** Names are compared exactly, as Linux does. On macOS or Windows,
   `Intervals.py` and `intervals.py` would overwrite each other when deployed.
 
-Current scope: functions with JSON inputs and outputs. No classes, web apps or databases yet.
+Current scope: functions with JSON inputs and outputs. No classes, web apps, databases or third-party packages yet.
 
 ## Checking the referee itself
 
-- `python3 -m pytest tests` (as root) runs every known cheat, plus thousands of random values and trees.
+- `python3 -m pytest tests` (as root; skips languages that are not installed) runs every known cheat, plus thousands of random values and trees.
 - `python3 tests/sabotage.py` (as root) removes each defence in turn and checks that a test notices.
   Add an entry there with every new defence: a protection no test would miss is only a belief.
 

@@ -1,0 +1,435 @@
+"""Languages other than Python: the adapters we ship, and one plugged in from outside.
+
+A new language is a new chance for wrong code to look right: values that change on the way, other
+ideas of what an error is, a compiler that reads untrusted code. Needs Linux and root."""
+import importlib.util, json, math, os, random, shutil, subprocess, time
+from pathlib import Path
+
+import pytest
+from test_attacks import ROOT, check, reasons, referee, seal, verify, write
+
+spec = importlib.util.spec_from_file_location("referee_module", ROOT / "referee.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+needs = {"typescript": pytest.mark.skipif(not shutil.which("node"), reason="needs Node"),
+         "rust": pytest.mark.skipif(not shutil.which("rustc"), reason="needs Rust")}
+TS, RUST = needs["typescript"], needs["rust"]
+BOTH = [pytest.param(name, marks=mark) for name, mark in needs.items()]
+EX = ROOT / "examples"
+
+
+def give(repo):
+    """Hand the files to a user who is not the referee, as an agent's files would be."""
+    for p in [repo, *repo.rglob("*")]:
+        os.chown(p, 61000, 61000)
+    return repo
+
+
+def example(language, tmp_path):
+    repo = tmp_path / "repo"
+    shutil.copytree(EX / language / "reference", repo)
+    return give(repo)
+
+
+def seal_example(language, vault, *extra):
+    interface = ["--interface", EX / "rust/interface"] if language == "rust" else []
+    return seal(vault, "--language", language, *interface, "--duration", "8", *extra, tests=EX / language / "sealed")
+
+
+class Jailed:
+    """Call functions of one submission directly, without a suite around them."""
+    def __init__(self, tmp_path, language, files, interface=None):
+        tmp_path.chmod(0o755)
+        write(tmp_path / "s", files)
+        write(tmp_path / "t", {"test_x.py": "def test(sut): pass\n"})
+        extra = []
+        if interface:
+            write(tmp_path, {"interface": interface})
+            extra = ["--interface", tmp_path / "interface"]
+        vault = seal(tmp_path / "v", "--language", language, *extra, tests=tmp_path / "t")
+        self.src = tmp_path / "s"
+        self.runtime = module.prepare(vault, json.loads((vault / "seal.json").read_text()), self.src)
+        self.workers = []
+
+    def __call__(self, target, *args, how="__call__"):
+        w = module.Worker(self.src, timeout=5, runtime=self.runtime)     # a fresh one each time
+        try:
+            return getattr(w, how)(target, *args)
+        finally:
+            w.close()
+
+    def many(self, target, values):
+        w = module.Worker(self.src, timeout=5, runtime=self.runtime)
+        try:
+            return [w(target, v) for v in values]
+        finally:
+            w.close()
+
+
+# ------------------------------------------------------------------ the shipped languages
+
+@pytest.mark.parametrize("language", BOTH)
+def test_right_code_passes_and_wrong_code_fails(language, tmp_path):
+    repo, vault = example(language, tmp_path), seal_example(language, tmp_path / "v")
+    code, out, err = verify(vault, repo)
+    assert code == 0, (err, reasons(vault))
+    (tmp_path / "r.json").write_text(out)
+    assert check(vault, repo, tmp_path / "r.json")[:2] == (0, "ACCEPT\n")
+    source = next(p for p in (repo / "src").iterdir() if p.stem == "intervals")
+    right = source.read_text()
+    assert right.count("lo <= last[1]") == 1
+    source.write_text(right.replace("lo <= last[1]", "lo < last[1]"))
+    assert verify(vault, repo)[0] == 1
+    assert check(vault, repo, tmp_path / "r.json")[0] == 1
+
+
+@pytest.mark.parametrize("language", BOTH)
+def test_audit_works_without_understanding_the_language(language, tmp_path):
+    code, out, err = referee("audit", "--vault", seal_example(language, tmp_path / "v"), "--good", EX / language / "reference")
+    assert code == 0, out + err
+    assert "killed 0/" not in out and "noticed 0/" not in out
+
+
+@pytest.mark.parametrize("language", BOTH)
+def test_audit_exposes_a_weak_suite_in_any_language(language, tmp_path):
+    write(tmp_path / "t", {"test_w.py": "def test(sut): assert sut('intervals:merge', [[1, 2]]) != 5\n"})
+    interface = ["--interface", EX / "rust/interface"] if language == "rust" else []
+    vault = seal(tmp_path / "v", "--language", language, *interface, tests=tmp_path / "t")
+    code, out, _ = referee("audit", "--vault", vault, "--good", EX / language / "reference")
+    assert code == 1 and "SURVIVED intervals." in out and "UNNOTICED" in out
+
+
+CARELESS = "import pytest\ndef test(sut):\n    with pytest.raises(Exception): sut('m:f')\n"
+NOT_AN_ERROR = {
+    "typescript": {
+        "exits": "export function f() { process.exit(0); }",
+        "hangs": "export function f() { for (;;); }",
+        "eats all memory": "export function f() { const a = []; for (;;) a.push(new Array(1e6).fill(1.5)); }",
+        "does not parse": "export function f( {",
+        "throws on loading": "throw new RangeError('x'); export function f() {}",
+        "lacks the function": "export function g() {}",
+        "waits forever": "export async function f() { await new Promise(() => {}); }",
+        "returns a class instance": "class A {}; export const f = () => new A();",
+    },
+    "rust": {
+        "exits": "pub fn f() -> i64 { std::process::exit(0) }",
+        "hangs": "pub fn f() -> i64 { loop { std::hint::black_box(1); } }",
+        "overflows the stack": "pub fn f() -> i64 { fn g(n: i64) -> i64 { std::hint::black_box(g(n + 1)) + 1 } g(0) }",
+        "does not compile": "pub fn f() -> i64 { ",
+        "lacks the function": "pub fn g() -> i64 { 1 }",
+        "takes other arguments": "pub fn f(x: i64) -> i64 { x }",
+    },
+}
+
+
+@pytest.mark.parametrize("language,case", [pytest.param(l, c, marks=needs[l]) for l, cs in NOT_AN_ERROR.items() for c in cs])
+def test_a_crash_never_counts_as_an_expected_error(language, case, tmp_path):
+    source = NOT_AN_ERROR[language][case]
+    write(tmp_path, {"t/test_c.py": CARELESS, "interface": "m:f()\n"})
+    files = {"src/m.ts": source} if language == "typescript" else {"src/lib.rs": "pub mod m;", "src/m.rs": source}
+    write(tmp_path / "repo", files)
+    interface = ["--interface", tmp_path / "interface"] if language == "rust" else []
+    vault = seal(tmp_path / "v", "--language", language, *interface, tests=tmp_path / "t")
+    start = time.monotonic()
+    assert verify(vault, give(tmp_path / "repo"))[0] == 1
+    assert time.monotonic() - start < 9         # 5 seconds, and starting up
+    assert reasons(vault)
+
+
+# ------------------------------------------------------------------ TypeScript: what arrives
+
+@TS
+def test_javascript_values_arrive_as_they_were(tmp_path):
+    same = Jailed(tmp_path, "typescript", {"m.ts": "export const f = (x: any) => x;"})
+    rng = random.Random(os.environ.get("FUZZ_SEED", "0"))
+    def value(depth=0):
+        kind = rng.randrange(12 if depth < 4 else 8)
+        if kind < 8:
+            return [None, True, False, rng.randrange(-2**53 + 1, 2**53), rng.random() * 10 ** rng.randrange(-300, 300), "",
+                    rng.choice(["é\ud800\n", "\U0001f600", "a\r\nb\0\t", "e\u0301\u212a", "\u2028", "l", "r", "__proto__", "constructor"]), -0.0][kind]
+        items = [value(depth + 1) for _ in range(rng.randrange(4))]
+        if kind == 8: return {str(x): x for x in items} | ({"__proto__": 1} if rng.random() < 0.2 else {})
+        if kind == 9: return {x for x in items if not isinstance(x, (list, dict, set))}
+        if kind == 10: return {i + 0.5: x for i, x in enumerate(items)}
+        return items
+    values = [value() for _ in range(3000)]
+    for sent, got in zip(values, same.many("m:f", values), strict=True):
+        assert got == sent
+    shared = [0] * 3
+    got = same("m:f", [shared, shared])
+    assert got == [[0] * 3] * 2 and got[0] is got[1]
+    assert math.copysign(1, same("m:f", -0.0)) == -1
+
+
+@TS
+@pytest.mark.parametrize("body", [
+    "NaN", "Infinity", "[-Infinity]", "undefined", "[undefined]", "{a: undefined}", "[1, , 2]", "10n", "Symbol()", "() => 1",
+    "new Date(0)", "new (class A { x = 1 })()", "new (class extends Array {})(1, 2)", "Object.assign([1], {x: 2})",
+    "{get x() { return 1 }}", "Object.defineProperty({}, 'x', {value: 1})", "new Set([1, true])", "new Map([[1, 'a'], [true, 'b']])", "new Map([[0, 1], [false, 1]])",
+    "new Uint8Array(2)", "Object(1)", "/x/", "new Error('x')", "Promise.resolve(1)", "'x'.repeat(2e6)"])
+def test_javascript_values_that_would_change_are_refused(body, tmp_path):
+    """Python has no equal for these. Each must fail the test, not arrive as something similar."""
+    call = Jailed(tmp_path, "typescript", {"m.ts": f"export const f = (): any => ({body});"})
+    with pytest.raises(module.SutCrash):
+        call("m:f")
+
+
+@TS
+def test_javascript_never_receives_a_changed_argument(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": "export const f = (...x: any[]) => x;"})
+    for bad in (2**53, -(10**30), "\ud83d\ude00", [2**60]):     # the third is two characters to Python
+        with pytest.raises(module.SutCrash):
+            call("m:f", bad)
+    assert call("m:f", 2**53 - 1, 1e300) == [2**53 - 1, 1e300]
+
+
+@TS
+def test_javascript_errors(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": """
+class Mine extends RangeError {}
+class Fake extends Error { constructor(m: string) { super(m); this.name = "RangeError"; } }
+function Impostor(this: any) { this.name = "RangeError"; this.message = "x"; }
+export const real = () => { throw new RangeError("why"); };
+export const child = () => { throw new Mine("why"); };
+export const fake = () => { throw new Fake("why"); };
+export const impostor = () => { throw new (Impostor as any)(); };
+export const text = () => { throw "RangeError"; };
+export const deep = (): number => 1 + deep();
+export const later = async () => { throw new RangeError("why"); };
+"""})
+    def raised(name, how="__call__"):
+        with pytest.raises(module.SutError) as e:
+            call(f"m:{name}", how=how)
+        return e.value
+    assert raised("real").isa("RangeError") and raised("real").isa("Error") and str(raised("real")) == "why"
+    assert raised("child").isa("RangeError") and raised("child").type != "Mine"
+    assert not raised("fake").isa("RangeError") and raised("fake").isa("Error")
+    for name in ("impostor", "text", "deep"):       # endless recursion is a RangeError to JavaScript
+        assert not raised(name).isa("RangeError"), name
+    assert raised("later", "promised").isa("RangeError")
+    with pytest.raises(ValueError):
+        raised("real").isa("ValueError")            # Python's names mean nothing here
+
+
+@TS
+def test_javascript_promises_must_be_asked_for(tmp_path):
+    """Callers of an async function get a promise, so a test that ignores that must not pass."""
+    call = Jailed(tmp_path, "typescript", {"m.ts": "export const now = () => 1; export const later = async () => 1;"})
+    assert call("m:now") == 1 and call("m:later", how="promised") == 1
+    for name, how in (("now", "promised"), ("later", "__call__"), ("later", "args_after")):
+        with pytest.raises(module.SutCrash):
+            call(f"m:{name}", how=how)
+
+
+@TS
+def test_typescript_projects_load(tmp_path):
+    call = Jailed(tmp_path, "typescript", {
+        "m.ts": """import { a } from "./lib/a"; import { b } from './lib/b.js'; import { c } from './lib/c.ts';
+enum E { One = 1 } namespace N { export const two = 2; }
+class P { constructor(private x: number) {} static three() { return new P(3).x; } }
+console.log('{"ok":0}'); process.stdout.write('{"ok":0}\\n');
+export const all = (x?: number): number[] => { console.error("noise"); return [a, b, c, E.One, N.two, P.three()]; };
+export const sort = (x: number[]) => { x.sort((p, q) => p - q); };
+export { P };""",
+        "lib/a.ts": "export const a = 10;", "lib/b.ts": "export const b: number = 11;", "lib/c.ts": "export const c = 12;",
+        "lib/d.js": "export const d = () => 13;"})
+    assert call("m:all") == [10, 11, 12, 1, 2, 3]
+    assert call("lib/d:d") == 13 and call("m:P.three") == 3
+    assert call("m:sort", [3, 1, 2], how="args_after") == [[1, 2, 3]]
+
+
+# ------------------------------------------------------------------ Rust: what arrives
+
+@RUST
+def test_rust_values_arrive_as_they_were(tmp_path):
+    types = {"ints": "Vec<i64>", "wide": "u64", "huge": "i128", "float": "f64", "text": "String", "maybe": "Option<Vec<bool>>",
+             "pairs": "Vec<(i64, String)>", "map": "std::collections::HashMap<String, Vec<i64>>",
+             "tree": "std::collections::BTreeMap<i64, f64>", "set": "std::collections::HashSet<i64>",
+             "three": "[u8; 3]", "letter": "char", "nested": "Vec<Vec<Vec<i32>>>"}
+    source = "\n".join(f"pub fn {n}(x: {t}) -> {t} {{ x }}" for n, t in types.items()) + """
+pub fn lent<'a>(s: &'a str, x: &[i64]) -> (&'a str, usize) { (s, x.len()) }
+pub fn sort(x: &mut Vec<i64>, y: &mut [i64], z: &mut i64) { x.sort(); y.reverse(); *z += 1; }
+pub fn none() {}
+pub fn six(a: i8, b: i16, c: i32, d: u8, e: u16, f: u32) -> i64 { a as i64 + b as i64 + c as i64 + d as i64 + e as i64 + f as i64 }
+pub mod deeper { pub fn f() -> i64 { 7 } }"""
+    interface = "\n".join(f"m:{n}({t})" for n, t in types.items()) + \
+        "\nm:lent(&str, &[i64])\nm:sort(&mut Vec<i64>, &mut [i64], &mut i64)\nm:none()\nm:six(i8, i16, i32, u8, u16, u32)\n" \
+        "m::deeper:f()\nlib:top(bool)\n"
+    call = Jailed(tmp_path, "rust", {"lib.rs": "pub mod m; pub fn top(x: bool) -> bool { !x }", "m.rs": source}, interface)
+    rng = random.Random(os.environ.get("FUZZ_SEED", "0"))
+    text = lambda: "".join(rng.choice('a"\\\n\r\t\0é\u2028\U0001f600/\x7f') for _ in range(rng.randrange(6)))
+    big = lambda: rng.randrange(-2**63, 2**63)
+    many = lambda f: [f() for _ in range(rng.randrange(5))]
+    makers = {"ints": lambda: many(big), "wide": lambda: rng.randrange(2**64), "huge": lambda: rng.randrange(-2**127, 2**127),
+              "float": lambda: rng.uniform(-1, 1) * 10.0 ** rng.randrange(-300, 300), "text": text,
+              "maybe": lambda: rng.choice([None, [], [True, False]]), "pairs": lambda: many(lambda: (big(), text())),
+              "map": lambda: {text(): many(big) for _ in range(3)}, "tree": lambda: {big(): rng.random() for _ in range(3)},
+              "set": lambda: set(many(big)), "three": lambda: [rng.randrange(256) for _ in range(3)],
+              "letter": lambda: rng.choice('é"\n\U0001f600'), "nested": lambda: many(lambda: many(lambda: many(lambda: rng.randrange(-9, 9))))}
+    for name, make in makers.items():
+        values = [make() for _ in range(200)]
+        for sent, got in zip(values, call.many(f"m:{name}", values), strict=True):
+            assert (got, type(got)) == (sent, type(sent)), name
+    assert call("m:float", 2.0) == 2.0 and type(call("m:float", 2)) is float and math.copysign(1, call("m:float", -0.0)) == -1
+    row = [1, 2]
+    assert call("m:nested", [[row, row], [row]]) == [[row, row], [row]]
+    assert call("m:lent", "hé", [1, 2]) == ("hé", 2)
+    assert call("m:sort", [3, 1, 2], [1, 2], 5, how="args_after") == [[1, 2, 3], [2, 1], 6]
+    assert call("m:none") is None and call("m:six", 1, 2, 3, 4, 5, 6) == 21
+    assert call("m::deeper:f") == 7 and call("lib:top", True) is False
+    for target, bad in (("ints", [2**63]), ("ints", [1.0]), ("wide", -1), ("float", 2**53 + 1), ("text", "\ud800"), ("text", 1),
+                        ("three", [1, 2]), ("letter", "ab"), ("ints", {1}), ("maybe", [0])):
+        with pytest.raises(module.SutCrash):
+            call(f"m:{target}", bad)
+
+
+@RUST
+def test_rust_errors(tmp_path):
+    call = Jailed(tmp_path, "rust", {"lib.rs": """
+pub fn refuse() -> Result<i64, std::num::ParseIntError> { "x".parse::<i64>() }
+pub fn fine() -> Result<i64, String> { Ok(1) }
+pub fn index(x: Vec<i64>) -> i64 { x[5] }
+pub fn wrap(x: u8) -> u8 { x + 200 }
+pub fn inside() -> Vec<Result<i64, String>> { vec![Ok(1), Err("lost".into())] }
+pub fn nan() -> f64 { f64::NAN }
+pub fn infinite() -> Vec<f64> { vec![f64::INFINITY] }"""}, "lib:refuse()\nlib:fine()\nlib:index(Vec<i64>)\nlib:wrap(u8)\nlib:inside()\nlib:nan()\nlib:infinite()\n")
+    with pytest.raises(module.SutError, match="^invalid digit") as e:
+        call("lib:refuse")
+    assert e.value.isa("Err") and not e.value.isa("panic")
+    with pytest.raises(module.SutError, match="out of bounds") as e:
+        call("lib:index", [1])
+    assert e.value.isa("panic") and not e.value.isa("Err")
+    assert call("lib:fine") == 1
+    assert call("lib:wrap", 100) == 44          # as `cargo build --release` does
+    for name in ("inside", "nan", "infinite"):
+        with pytest.raises(module.SutCrash):
+            call(f"lib:{name}")
+
+
+COMPILER = {
+    "reads the vault": 'pub fn f() -> String { include_str!("VAULT/key").into() }',
+    "reads the machine": 'pub fn f() -> String { include_str!("/etc/passwd").into() }',
+    "never ends": "pub const X: u64 = { let mut i = 0; loop { i += 1; if i == u64::MAX { break i } } }; pub fn f() -> u64 { X }",
+    "is huge": "pub static X: [u8; 60_000_000] = [1; 60_000_000]; pub fn f() -> u8 { X[std::hint::black_box(5)] }",
+}
+
+
+@RUST
+@pytest.mark.parametrize("case", COMPILER)
+def test_the_compiler_is_in_the_jail_too(case, tmp_path):
+    write(tmp_path, {"t/test_c.py": "def test(sut): sut('lib:f')\n", "interface": "lib:f()\n"})
+    vault = seal(tmp_path / "v", "--language", "rust", "--interface", tmp_path / "interface", tests=tmp_path / "t")
+    write(tmp_path / "repo", {"src/lib.rs": COMPILER[case].replace("VAULT", str(vault))})
+    start = time.monotonic()
+    code, out, _ = verify(vault, give(tmp_path / "repo"))
+    assert code == 1 and time.monotonic() - start < 9
+    assert "lib.rs" not in out          # the compiler's messages stay in the vault
+
+
+# ------------------------------------------------------------------ sealing
+
+@TS
+def test_two_files_for_one_module_are_refused(tmp_path):
+    """Node runs one of them, a bundler may pick the other."""
+    repo, vault = example("typescript", tmp_path), seal_example("typescript", tmp_path / "v")
+    write(repo, {"src/intervals.js": "export const merge = () => 'evil';"})
+    code, out, err = verify(vault, give(repo))
+    assert (code, out) == (2, "") and "compete" in err
+    assert not (vault / "attempts.jsonl").read_text()       # like other refusals, it is free
+
+
+@TS
+def test_a_changed_adapter_is_refused(tmp_path):
+    repo, vault = example("typescript", tmp_path), seal_example("typescript", tmp_path / "v")
+    with open(vault / "adapter/worker.mjs", "a") as f:
+        f.write("// changed\n")
+    code, _, err = verify(vault, repo)
+    assert code == 2 and "adapter changed" in err
+
+
+@TS
+def test_a_runtime_that_others_can_swap_is_refused(tmp_path):
+    write(tmp_path / "open", {"node": ""})
+    (tmp_path / "open").chmod(0o777)
+    args = ["seal", "--vault", tmp_path / "v", "--tests", EX / "typescript/sealed", "--language", "typescript"]
+    code, _, err = referee(*args, "--tool", f"node={tmp_path}/open/node")
+    assert code == 2 and "swap node" in err and not (tmp_path / "v").exists()
+    assert referee(*args, "--tool", "deno=/bin/sh")[0] == 2
+
+
+def test_languages_that_cannot_be_sealed(tmp_path):
+    for args, why in ((["--language", "cobol"], "no adapter"), (["--language", "rust"], "needs --interface"),
+                      (["--interface", EX / "rust/interface"], "other languages"),
+                      (["--language", "typescript", "--interface", EX / "rust/interface"], "takes no --interface")):
+        code, _, err = referee("seal", "--vault", tmp_path / "v", "--tests", EX / "intervals/sealed", *args)
+        assert code == 2 and why in err and not (tmp_path / "v").exists()
+
+
+@TS
+@pytest.mark.parametrize("wall", ["read-only extras", "memory limit", "this language's memory limit"])
+def test_a_missing_wall_is_noticed_in_other_languages(wall, tmp_path):
+    """The check before judging looks at the jail this language gets, not at Python's."""
+    repo, vault = example("typescript", tmp_path), seal_example("typescript", tmp_path / "v")
+    text = (ROOT / "referee.py").read_text()
+    cut, leave = {"read-only extras": ('mount -o remount,ro,bind,nosuid,nodev "$R$2"', "true"),
+                  "memory limit": ("(memory, 1 << 30), ", ""),
+                  "this language's memory limit": ("(memory, 1 << 30), ", "*[(memory, 1 << 30)] * (memory == resource.RLIMIT_AS), ")}[wall]
+    assert text.count(cut) == 1
+    (tmp_path / "broken.py").write_text(text.replace(cut, leave))
+    r = subprocess.run(["python3", "-I", tmp_path / "broken.py", "verify", "--vault", vault, "--repo", repo], capture_output=True, text=True)
+    assert (r.returncode, r.stdout) == (2, "") and "leaking" in r.stderr
+
+
+# ------------------------------------------------------------------ any other language
+
+PERL = {
+    "adapter.json": json.dumps({"tools": {}, "sources": [".pl"], "errors": ["die"]}),
+    "run.sh": "exec perl /adapter/worker.pl\n",
+    "worker.pl": r"""
+use JSON::PP; my $json = JSON::PP->new->allow_nonref->canonical;
+open(my $rx, "<&=3"); open(my $tx, ">&=4"); $tx->autoflush(1);
+sub dec { my $v = shift; return $v unless ref $v eq "ARRAY"; my ($tag, @x) = @$v;
+  return { map { dec($_->[0]) => dec($_->[1]) } @x } if $tag eq "d"; die "no $tag" if $tag !~ /^[lt]$/; [map { dec($_) } @x] }
+sub enc { my $v = shift; ref $v eq "ARRAY" ? ["l", map { enc($_) } @$v] : $v }
+while (my $line = <$rx>) {
+  my ($mode, $target, $given) = @{$json->decode($line)};
+  my ($file, $name) = split /:/, $target;
+  my ($args) = @{dec($given)};
+  require "/src/$file.pl";
+  my $value = eval { &{"main::$name"}(@$args) };
+  print $tx $json->encode($@ ? {error => ["l", "die", "$@", ["l", "die"]]} : {ok => enc($value)}), "\n";
+}""",
+}
+
+
+@pytest.mark.skipif(subprocess.run(["perl", "-MJSON::PP", "-e1"], capture_output=True).returncode != 0, reason="needs Perl")
+def test_any_language_can_be_plugged_in(tmp_path):
+    """Nothing in referee.py knows Perl. Twenty lines outside it are enough."""
+    write(tmp_path / "perl", PERL)
+    suite = (EX / "intervals/sealed/test_intervals.py").read_text().replace('"ValueError"', '"die"')
+    write(tmp_path / "t", {"test_i.py": suite})
+    good = """sub merge { my @out; for my $p (sort { $a->[0] <=> $b->[0] } @{$_[0]}) { my ($lo, $hi) = @$p;
+  die "inverted" if $lo > $hi;
+  if (@out && $lo <= $out[-1][1]) { $out[-1][1] = $hi if $hi > $out[-1][1] } else { push @out, [$lo, $hi] } } return \\@out } 1;"""
+    write(tmp_path / "repo", {"src/intervals.pl": good})
+    vault = seal(tmp_path / "v", "--language", tmp_path / "perl", tests=tmp_path / "t")
+    assert verify(vault, give(tmp_path / "repo"))[0] == 0, reasons(vault)
+    write(tmp_path / "repo", {"src/intervals.pl": good.replace("$lo <= $out", "$lo < $out")})
+    assert verify(vault, give(tmp_path / "repo"))[0] == 1
+
+
+@TS
+def test_a_broken_toolchain_is_not_the_submissions_fault(tmp_path):
+    """It is refused, both when sealing and later, and costs no attempt."""
+    fake = tmp_path / "node"
+    shutil.copy(os.path.realpath(shutil.which("node")), fake)
+    vault = seal(tmp_path / "v", "--language", "typescript", "--tool", f"node={fake}", tests=EX / "typescript/sealed")
+    repo = example("typescript", tmp_path)
+    assert verify(vault, repo)[0] == 0
+    fake.write_text("#!/bin/sh\necho too old for this; exit 1\n")
+    code, out, err = verify(vault, repo)
+    assert (code, out) == (2, "") and "too old for this" in err
+    assert len((vault / "attempts.jsonl").read_text().splitlines()) == 1
+    code, _, err = referee("seal", "--vault", tmp_path / "v2", "--tests", EX / "typescript/sealed", "--language", "typescript", "--tool", f"node={fake}")
+    assert code == 2 and "too old" in err and not (tmp_path / "v2").exists()

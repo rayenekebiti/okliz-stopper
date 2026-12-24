@@ -9,14 +9,16 @@
 Invariant: agent code runs only in the sandboxed worker. The judge holds the
 tests, the expected values and the key, and receives nothing but JSON back.
 """
-import argparse, ast, builtins, copy, fcntl, hashlib, hmac, json, math, os, random, resource, secrets
+import argparse, ast, builtins, copy, fcntl, hashlib, hmac, json, math, os, random, re, resource, secrets
 import select, shutil, signal, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 import pytest
 
 MAX_REPLY = 1 << 20
+MAX_BUILD = 64 << 20
 MAX_FILES, MAX_BYTES, MAX_DEPTH = 10_000, 64 << 20, 64
+ADAPTERS = Path(__file__).resolve().parent / "adapters"
 CACHES = {"__pycache__", ".pytest_cache"}
 # Python prefers some of these over the .py beside them, and which one it picks depends on
 # the interpreter version, so what we judge might not be what later runs. Refuse, never skip.
@@ -64,6 +66,7 @@ def dec(v, made=None):
     elif tag == "s": out.update(dec(x, made) for x in rest)
     elif tag == "d": out.update((dec(k, made), dec(x, made)) for k, x in rest)
     else: made[slot] = out = tuple([dec(x, made) for x in rest])
+    if len(out) != len(rest): raise ValueError("items merged")      # say 1 and true, from JavaScript
     return out
 """
 exec(CODEC)
@@ -91,8 +94,8 @@ def main():         # locals, so careless code cannot disturb them through __mai
             t = type(e)
             name = t.__name__ if is_real(t) else f"{t.__module__}.{t.__qualname__}"
             kind, value = "error", [name, str.__str__(str(e)), [c.__name__ for c in real if issubclass(t, c)]]
-        try: reply = json.dumps({kind: enc(value)})     # outside the try above: failing to send
-        except Exception: reply = '{"bad": 0}'          # an answer is not the same as an error
+        try: reply = json.dumps({kind: enc(value)})     # outside the try above: failing to send it
+        except Exception: reply = '{"bad": "a result that is not plain data"}'      # is not an error
         tx.write(reply.encode() + b"\n"); tx.flush()
 main()
 """
@@ -100,7 +103,7 @@ main()
 # Paths arrive as positional parameters, so nothing is interpolated into shell.
 JAIL = r"""
 set -e
-R=$1 SRC=$2 PY=$3 CODE=$4 ID=$5
+R=$1 SRC=$2 ID=$3; shift 3
 mount --bind "$R" "$R"
 mkdir -p "$R/usr" "$R/src" "$R/proc" "$R/dev" "$R/tmp"
 mount --bind /usr "$R/usr";   mount -o remount,ro,bind,nosuid,nodev "$R/usr"
@@ -108,28 +111,58 @@ mount --bind "$SRC" "$R/src"; mount -o remount,ro,bind,nosuid,nodev "$R/src"
 mount -t proc -o nosuid,nodev,noexec proc "$R/proc"
 mount -t tmpfs -o size=16m,nosuid,nodev tmpfs "$R/tmp"
 for d in null urandom; do touch "$R/dev/$d"; mount --bind "/dev/$d" "$R/dev/$d"; done
-for l in bin lib lib64; do [ -e "/usr/$l" ] && ln -s "usr/$l" "$R/$l"; done
+for l in bin lib lib64; do      # links into /usr on most systems, real folders on Alpine
+  if [ -L "/$l" ]; then ln -s "usr/$l" "$R/$l"
+  elif [ -d "/$l" ]; then mkdir "$R/$l"; mount --bind "/$l" "$R/$l"; mount -o remount,ro,bind,nosuid,nodev "$R/$l"; fi
+done
+while [ "$1" != -- ]; do        # whatever else this language needs: pairs of (here, in the jail)
+  if [ -d "$1" ]; then mkdir -p "$R$2"; else mkdir -p "$R${2%/*}"; : > "$R$2"; fi
+  mount --bind "$1" "$R$2"; mount -o remount,ro,bind,nosuid,nodev "$R$2"
+  shift 2
+done
+shift
 mount -o remount,ro,bind,nosuid "$R"
-exec chroot "$R" /usr/bin/setpriv --reuid "$ID" --regid "$ID" --clear-groups \
-  --no-new-privs --bounding-set=-all --inh-caps=-all "$PY" -I -B -c "$CODE"
+exec chroot "$R" setpriv --reuid "$ID" --regid "$ID" --clear-groups \
+  --no-new-privs --bounding-set=-all --inh-caps=-all "$@"
 """
 
 
-def _limits(cpu):
-    for what, n in ((resource.RLIMIT_AS, 1 << 30), (resource.RLIMIT_CPU, cpu),
+def _limits(cpu, memory):
+    if memory != resource.RLIMIT_AS:        # the judge has a cap of its own, which jails inherit
+        most = resource.getrlimit(resource.RLIMIT_AS)[1]
+        resource.setrlimit(resource.RLIMIT_AS, (most, most))
+    for what, n in ((memory, 1 << 30), (resource.RLIMIT_CPU, cpu),
                     (resource.RLIMIT_FSIZE, 16 << 20), (resource.RLIMIT_NPROC, 64),
                     (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 256)):
         resource.setrlimit(what, (n, n))
 
 
+class Runtime:
+    """How to run submissions in one language: the command, and what else the jail must show it."""
+    def __init__(self, command, mounts=(), memory=resource.RLIMIT_AS, errors=None):
+        self.command, self.mounts, self.memory = command, [tuple(map(str, m)) for m in mounts], memory
+        self.errors = errors            # names that `isa` accepts; None means Python's own
+
+
+def python(code=None):
+    """This interpreter. It may live outside /usr, as pyenv, uv and conda installs do."""
+    home = os.path.realpath(sys.base_prefix)
+    return Runtime([os.path.realpath(sys.executable), "-I", "-B", "-c", code or WORKER],
+                   [] if Path(home).is_relative_to("/usr") else [(home, home)])
+
+
 class SutError(Exception):
     """The code under test raised. Check it with `.isa("ValueError")`, which means the real
     built-in class or a subclass, not merely something with that name."""
-    def __init__(self, type_, message, built_in):
+    def __init__(self, type_, message, built_in, errors=None):
         super().__init__(message)       # nothing added: tests match on this text
-        self.type, self.built_in = str(type_), built_in
+        self.type, self.built_in, self.errors = str(type_), built_in, errors
 
     def isa(self, name):
+        if self.errors is not None:
+            if name not in self.errors:
+                raise ValueError(f"isa() takes one of {self.errors} here, not {name!r}")
+            return name in self.built_in
         known = getattr(builtins, name, None) if type(name) is str else None
         if not (isinstance(known, type) and issubclass(known, BaseException)):
             raise ValueError(f"isa() takes the name of a built-in exception, not {name!r}")
@@ -165,9 +198,10 @@ class Worker:
     """One jailed interpreter. `worker("module:function", *args)` -> plain JSON data."""
     Error = SutError
 
-    def __init__(self, src, timeout=5.0, deadline=math.inf, code=WORKER, tamper=None):
+    def __init__(self, src, timeout=5.0, deadline=math.inf, runtime=None, tamper=None):
         self.timeout, self.deadline, self.buf, self.crash = timeout, deadline, b"", None
         self.tamper = tamper    # only `audit` sets this
+        self.runtime = runtime = runtime or python()
         # Only a backstop, in case the referee is killed: the deadline is what stops slow code.
         cpu = math.ceil(max(1, min(3600, deadline - time.monotonic()))) + 1
         # A fresh uid each time: per-user kernel state (keyrings, process quotas) cannot be shared.
@@ -176,10 +210,10 @@ class Worker:
         os.chmod(self.root, 0o755)
         self.p = subprocess.Popen(
             ["unshare", "--mount", "--pid", "--net", "--ipc", "--uts", "--fork",
-             "--kill-child", "sh", "-c", JAIL, "jail", self.root, str(src),
-             os.path.realpath(sys.executable), code, str(self.uid)],
+             "--kill-child", "sh", "-c", JAIL, "jail", self.root, str(src), str(self.uid),
+             *(p for m in runtime.mounts for p in m), "--", *runtime.command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, cwd="/", preexec_fn=lambda: _limits(cpu))
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, cwd="/", preexec_fn=lambda: _limits(cpu, runtime.memory))
         os.set_blocking(self.p.stdin.fileno(), False)
 
     def __call__(self, target, /, *args, **kwargs):
@@ -188,6 +222,10 @@ class Worker:
     def args_after(self, target, /, *args, **kwargs):
         """The positional arguments as the call left them, to check for in-place changes."""
         return self._call("args", target, args, kwargs)
+
+    def promised(self, target, /, *args, **kwargs):
+        """What the promise returned by the call resolves to. Fails if it returns no promise."""
+        return self._call("promise", target, args, kwargs)
 
     def _call(self, mode, target, args, kwargs):
         if self.crash:          # a late answer must not be taken for this call's
@@ -208,13 +246,15 @@ class Worker:
         self._send(request.encode() + b"\n")
         try:
             reply = json.loads(self._line(), parse_float=_finite, parse_constant=_finite)
+            if "bad" in reply:
+                raise SutCrash(f"no usable answer: {reply['bad']}")
             if "error" not in reply:
                 return dec(reply["ok"])
             type_, message, built_in = dec(reply["error"])
             built_in = list(built_in)
         except (ValueError, LookupError, TypeError, RecursionError):
             raise SutCrash("malformed reply, or a result that is not plain data") from None
-        raise SutError(type_, message, built_in)
+        raise SutError(type_, message, built_in, self.runtime.errors)
 
     def _wait(self, read=(), write=()):
         left = self.until - time.monotonic()
@@ -242,6 +282,18 @@ class Worker:
                 raise SutCrash("reply too large")
         line, _, self.buf = self.buf.partition(b"\n")
         return line
+
+    def everything(self):
+        """All the worker prints until it ends, for a build."""
+        self.until = min(time.monotonic() + 600, self.deadline)
+        while True:
+            self._wait(read=[self.p.stdout])
+            chunk = os.read(self.p.stdout.fileno(), 1 << 20)
+            if not chunk:
+                return self.buf
+            self.buf += chunk
+            if len(self.buf) > MAX_BUILD:
+                raise SutCrash("the built program is too large")
 
     def close(self):
         # Kill the jail's PID 1 directly: that takes every process in the jail with it. Killing
@@ -273,21 +325,28 @@ nnp = [l.split()[1] for l in open("/proc/self/status") if l.startswith("NoNewPri
 line = sys.stdin.readline()
 print(json.dumps({"ok": enc({"uid": os.getuid(), "caps": any(int(c, 16) for c in caps),
   "vault": os.path.exists(json.loads(line)[1]), "net": net, "pid": os.getpid(),
-  "no_new_privs": nnp, "read_only": [bool(os.statvfs(p).f_flag & os.ST_RDONLY) for p in ("/", "/usr", "/src")],
-  "limits": [resource.getrlimit(k)[1] for k in (resource.RLIMIT_AS, resource.RLIMIT_FSIZE,
-             resource.RLIMIT_NPROC, resource.RLIMIT_CORE, resource.RLIMIT_NOFILE)],
+  "no_new_privs": nnp, "read_only": [bool(os.statvfs(p).f_flag & os.ST_RDONLY) for p in ("/", "/usr", "/src", *dec(json.loads(line)[2])[0])],
+  "limits": [min(resource.getrlimit(k)[1] % (1 << 64) for k in (resource.RLIMIT_AS, resource.RLIMIT_DATA)),
+             *(resource.getrlimit(k)[1] for k in (resource.RLIMIT_FSIZE, resource.RLIMIT_NPROC,
+                                                  resource.RLIMIT_CORE, resource.RLIMIT_NOFILE))],
   "ns": {n: os.readlink("/proc/self/ns/" + n) for n in ("mnt", "pid", "net", "ipc", "uts")}})}), flush=True)
 """
 
 
-def preflight(vault):
+def preflight(vault, config):
     """Prove the jail holds before trusting it. A broken sandbox must not fail open."""
+    probe, extra, memory = python(PROBE), [], resource.RLIMIT_AS
+    if config.get("adapter"):       # the jail this language gets, with the probe inside it
+        extra, memory = jail_for(vault, config)
+    probe.mounts, probe.memory = probe.mounts + extra, memory
+    inside = [there for _, there in probe.mounts]
     with tempfile.TemporaryDirectory() as empty:
-        w = Worker(empty, code=PROBE)
+        w = Worker(empty, runtime=probe)
         try:
-            got, uid = w(str(vault)), w.uid
+            got, uid = w(str(vault), *inside), w.uid
         except SutCrash as e:
-            raise Refused(f"sandbox did not start ({e}); needs Linux and root") from None
+            raise Refused(f"sandbox did not start ({e}); needs Linux, util-linux and full root "
+                          "(in a container: --privileged)") from None
         finally:
             w.close()
     ours, theirs = namespaces(), got.pop("ns")
@@ -295,9 +354,96 @@ def preflight(vault):
     if shared:
         raise Refused(f"sandbox shares {', '.join(shared)} with this machine")
     want = {"uid": uid, "caps": False, "vault": False, "net": ["lo"], "pid": 1,
-            "no_new_privs": ["1"], "read_only": [True] * 3, "limits": [1 << 30, 16 << 20, 64, 0, 256]}
+            "no_new_privs": ["1"], "read_only": [True] * (3 + len(inside)), "limits": [1 << 30, 16 << 20, 64, 0, 256]}
     if got != want:
         raise Refused(f"sandbox is leaking: {got}")
+    if (vault / "adapter/check.sh").exists():       # a broken compiler is not the submission's fault
+        with tempfile.TemporaryDirectory() as empty:
+            w = Worker(empty, deadline=time.monotonic() + 60, runtime=Runtime(["sh", "-c", CHECK], extra, memory))
+            try:
+                said = w.everything().decode(errors="replace").strip()
+            except SutCrash as e:
+                said = str(e)
+            finally:
+                w.close()
+        if said != "works":
+            raise Refused(f"{config['language']} does not work in the sandbox: {said}")
+
+
+# ---------------------------------------------------------------- languages
+
+# An adapter is a folder sealed with the tests. adapter.json says how to build and run submissions
+# in one language; adapters/README.md describes it. It all happens in the jail: compilers read
+# untrusted code too, and what they produce is as untrusted as the source.
+BUILD = r"""
+exec 3>&1 </dev/null >/tmp/log 2>&1
+cd /tmp
+if sh /adapter/build.sh; then echo built >&3; exec cat /tmp/out >&3; fi
+echo failed >&3; tail -c 4000 /tmp/log >&3
+"""
+CHECK = "if sh /adapter/check.sh </dev/null >/tmp/log 2>&1; then echo works; else tail -c 2000 /tmp/log; fi"
+RUN = "exec 3<&0 4>&1 </dev/null >/dev/null 2>&1; exec sh /adapter/run.sh"
+
+
+def writable_by_others(path):
+    """The first folder on the way to `path` where someone else could swap it, or None."""
+    for folder in (path, *path.parents):
+        st = folder.stat()
+        if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            return folder
+
+
+def read_adapter(vault):
+    return json.loads((vault / "adapter/adapter.json").read_text())
+
+
+def jail_for(vault, config):
+    """What a language's jail shows besides /usr and the submission, and which memory limit it has."""
+    for name, path in config["tools"].items():
+        if not os.path.exists(path):
+            raise Refused(f"{name} is no longer at {path}; seal again")
+        if at := writable_by_others(Path(path)):
+            raise Refused(f"others can write to {str(at)!r}, so they could swap {name}")
+    mounts = [(str(vault / "adapter"), "/adapter"),
+              *((path, f"/tools/{name}") for name, path in config["tools"].items())]
+    if os.path.isdir("/etc/alternatives"):      # Debian's `cc` and many others are links through it
+        mounts.append(("/etc/alternatives", "/etc/alternatives"))
+    # Some runtimes reserve far more addresses than they use, so for those count only what they use.
+    return mounts, resource.RLIMIT_DATA if read_adapter(vault).get("reserves_memory") else resource.RLIMIT_AS
+
+
+def prepare(vault, config, src, deadline=math.inf):
+    """Build the submission, if its language needs that, and return how to run it."""
+    if not config.get("adapter"):
+        return python()
+    adapter = read_adapter(vault)
+    mounts, memory = jail_for(vault, config)
+    if (vault / "adapter/build.sh").exists():
+        w = Worker(src, deadline=deadline, runtime=Runtime(["sh", "-c", BUILD], mounts, memory))
+        try:
+            status, _, data = w.everything().partition(b"\n")
+        finally:
+            w.close()
+        if status != b"built":
+            raise SutCrash("does not build: " + data.decode(errors="replace"))
+        program = Path(tempfile.mkdtemp(prefix="referee-build-")) / "program"
+        program.write_bytes(data)
+        program.chmod(0o755)
+        mounts = [*mounts, (str(program), "/program")]
+    return Runtime(["sh", "-c", RUN], mounts, memory, adapter["errors"])
+
+
+def refuse_ambiguous(vault, config, src):
+    """`a.ts` beside `a.js`: which one runs depends on the tool, so judging one proves nothing."""
+    rivals = read_adapter(vault).get("rivals", []) if config.get("adapter") else []
+    seen = {}
+    for path in sorted(Path(src).rglob("*")):
+        for suffix in rivals:
+            if path.name.endswith(suffix):
+                stem = path.with_name(path.name.removesuffix(suffix))
+                if seen.setdefault(stem, path) != path:
+                    raise Refused(f"{seen[stem].relative_to(src)} and {path.relative_to(src)} "
+                                  "compete for the same name; keep one")
 
 
 # ---------------------------------------------------------------- snapshots
@@ -371,9 +517,9 @@ def snapshot(src, dest, drop_caches=False):
 
 class Judge:
     """pytest plugin living in the trusted process."""
-    def __init__(self, src, seed, timeout, deadline, tamper=None):
+    def __init__(self, src, seed, timeout, deadline, runtime=None, tamper=None):
         self.src, self.seed, self.timeout, self.deadline = src, seed, timeout, deadline
-        self.tamper = tamper
+        self.runtime, self.tamper = runtime, tamper
         self.collected, self.passed, self.failed = [], set(), {}
 
     @pytest.fixture
@@ -381,7 +527,7 @@ class Judge:
         if time.monotonic() > self.deadline:
             raise SutCrash("out of time")
         # Fresh per test, so no state carries over.
-        w = Worker(self.src, self.timeout, self.deadline, tamper=self.tamper)
+        w = Worker(self.src, self.timeout, self.deadline, self.runtime, self.tamper)
         yield w
         w.close()
         if w.crash:             # fails the test even if it caught this, say with `raises(Exception)`
@@ -405,8 +551,9 @@ class Judge:
             self.passed.add(report.nodeid)
 
 
-def run_suite(vault, src, *extra, seed=None, timeout=5.0, deadline=math.inf, tamper=None):
-    judge = Judge(src, seed or secrets.token_hex(16), timeout, deadline, tamper)
+def run_suite(vault, src, *extra, seed=None, timeout=5.0, deadline=math.inf, runtime=None,
+              tamper=None):
+    judge = Judge(src, seed or secrets.token_hex(16), timeout, deadline, runtime, tamper)
     for k in [k for k in os.environ if k.startswith(("PYTEST", "PYTHON"))]:
         del os.environ[k]
     os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
@@ -436,13 +583,18 @@ def judge_until(vault, src, config, seed, details, end):
         try:
             null = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2): os.dup2(null, fd)
-            resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
-            judge = run_suite(vault, src, seed=seed, timeout=config["timeout"],
-                              deadline=end - 0.1 * config["duration"])
+            # The soft limit alone: containers may forbid raising the hard one again for a jail.
+            resource.setrlimit(resource.RLIMIT_AS, (4 << 30, resource.getrlimit(resource.RLIMIT_AS)[1]))
+            deadline = end - 0.1 * config["duration"]
+            runtime = prepare(vault, config, src, deadline)
+            judge = run_suite(vault, src, seed=seed, timeout=config["timeout"], deadline=deadline,
+                              runtime=runtime)
             details.write_text(json.dumps({"passed": sorted(judge.passed), "failed": judge.failed,
                                            "seed": seed}, indent=1))
             if judge.passed == set(config["nodes"]) and not judge.failed:
                 os.write(tx, b"P")
+        except SutCrash as e:       # from `prepare`: in a test, pytest reports it
+            details.write_text(json.dumps({"passed": [], "failed": {"build": str(e)}, "seed": seed}))
         finally:
             os._exit(0)
     os.close(tx)
@@ -481,6 +633,10 @@ def open_vault(path):
     with tempfile.TemporaryDirectory() as tmp:
         if snapshot(vault / "tests", tmp) != config["tests"]:
             raise Refused("sealed tests changed since sealing")
+    if config.get("adapter"):
+        with tempfile.TemporaryDirectory() as tmp:
+            if snapshot(vault / "adapter", tmp) != config["adapter"]:
+                raise Refused("sealed adapter changed since sealing")
     return vault, config
 
 
@@ -511,6 +667,38 @@ def repeated_names(tree):
                 yield from repeated_names(node)
 
 
+def seal_adapter(a, vault):
+    """Copy the language's adapter into the vault. Return what seal.json must remember about it."""
+    if a.language == "python":
+        if a.interface or a.tool:
+            raise Refused("--interface and --tool are for other languages")
+        return {}
+    folder = Path(a.language) if "/" in a.language else ADAPTERS / a.language
+    if not (folder / "adapter.json").is_file():
+        raise Refused(f"no adapter for {a.language!r}; there are {sorted(p.parent.name for p in ADAPTERS.glob('*/adapter.json'))}"
+                      ", or give the path of your own")
+    snapshot(folder.resolve(), vault / "adapter", drop_caches=True)
+    adapter = read_adapter(vault)
+    if bool(a.interface) != ("interface" in adapter):
+        raise Refused(f"{a.language} needs --interface FILE: {adapter['interface']}" if "interface" in adapter
+                      else f"{a.language} takes no --interface")
+    if a.interface:
+        (vault / "adapter/interface").write_bytes(Path(a.interface).read_bytes())
+    given, tools = dict(t.split("=", 1) for t in a.tool), {}
+    if unknown := set(given) - set(adapter["tools"]):
+        raise Refused(f"{a.language} uses no tool called {sorted(unknown)}")
+    for name, find in adapter["tools"].items():
+        found = given.get(name) or subprocess.run(["sh", "-c", find], capture_output=True, text=True).stdout.strip()
+        if not found or not os.path.exists(found):
+            raise Refused(f"cannot find {name}; pass --tool {name}=/path/to/it")
+        tools[name] = os.path.realpath(found)
+    with tempfile.TemporaryDirectory() as tmp:
+        digest = snapshot(vault / "adapter", tmp)
+    config = {"language": a.language, "adapter": digest, "tools": tools}
+    jail_for(vault, config)         # refuses tools that others could swap
+    return config
+
+
 def cmd_seal(a):
     vault = Path(a.vault).resolve()
     if vault.exists():
@@ -518,6 +706,7 @@ def cmd_seal(a):
     vault.mkdir(mode=0o700, parents=True)
     try:
         digest = snapshot(Path(a.tests).resolve(), vault / "tests", drop_caches=True)
+        language = seal_adapter(a, vault)
         (vault / "pytest.ini").write_text("[pytest]\n")
         (vault / "key").write_bytes(secrets.token_bytes(32))
         judge = run_suite(vault, "/nonexistent", "--collect-only")
@@ -531,7 +720,9 @@ def cmd_seal(a):
                 raise Refused(f"{path.name} defines {lost} twice, so the first one would never run")
         config = {"tests": digest, "nodes": nodes, "source_dir": a.source_dir,
                   "max_attempts": a.max_attempts, "timeout": a.timeout,
-                  "duration": a.duration}
+                  "duration": a.duration, **language}
+        if language:
+            preflight(vault, config)
         (vault / "seal.json").write_text(json.dumps(config, indent=1))
     except BaseException:
         shutil.rmtree(vault)
@@ -554,7 +745,7 @@ def cmd_verify(a):
         raise Refused("the submission belongs to the same user as the referee, so whoever "
                       "wrote it may be able to read the vault too. Run the agent as another "
                       "user, or on another machine (then pass --allow-same-user)")
-    preflight(vault)
+    preflight(vault, config)
     with open(vault / "attempts.jsonl", "a+") as log, \
          tempfile.TemporaryDirectory(prefix="referee-src-") as tmp:
         fcntl.flock(log, fcntl.LOCK_EX)
@@ -565,6 +756,7 @@ def cmd_verify(a):
         seed = secrets.token_hex(16)
         os.chmod(tmp, 0o755)
         digest = snapshot(src, tmp)
+        refuse_ambiguous(vault, config, tmp)
         # Recorded before judging, so killing the referee does not refund the attempt.
         log.write(json.dumps({"attempt": attempt, "source": digest, "seed": seed}) + "\n")
         log.flush()
@@ -599,10 +791,8 @@ def export(judged, target):
     parent = target.parent
     if parent.resolve(strict=True) != parent:   # whoever owns a link can point it elsewhere later
         raise Refused(f"{parent} goes through a symlink; give the real path")
-    for folder in (parent, *parent.parents):
-        st = folder.stat()
-        if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
-            raise Refused(f"others can write to {str(folder)!r}, so they could swap the export")
+    if folder := writable_by_others(parent):
+        raise Refused(f"others can write to {str(folder)!r}, so they could swap the export")
     partial = Path(tempfile.mkdtemp(prefix=".referee-export-", dir=parent))
     try:
         shutil.copytree(judged, partial / "files")
@@ -666,6 +856,20 @@ def mutants(code):
             yield node.lineno, what, ast.unparse(ast.fix_missing_locations(t))
 
 
+TEXT_SWAPS = {"<": "<=", "<=": "<", ">": ">=", ">=": ">", "==": "!=", "!=": "==", "===": "!==", "!==": "===",
+              "+": "-", "-": "+", "*": "+", "&&": "||", "||": "&&"}
+
+
+def text_mutants(code):
+    """The same small changes for languages we cannot parse: operators between spaces, and numbers."""
+    for m in re.finditer(r"(?<= )(?:[<>=!]==?|[<>+*-]|&&|\|\|)(?= )|(?<![\w.])\d+(?![\w.])", code):
+        old, start = m[0], code.rfind("\n", 0, m.start()) + 1
+        if "//" in code[start:m.start()] or "#" in code[start:m.start()] or not (old.isdigit() or old in TEXT_SWAPS):
+            continue
+        new = str(int(old) + 1) if old.isdigit() else TEXT_SWAPS[old]
+        yield code.count("\n", 0, m.start()) + 1, f"{old} became {new}", code[:m.start()] + new + code[m.end():]
+
+
 def corruptions(v):
     """Yield (what, wrong version of v): mistakes in a result, whatever code might cause them."""
     t = type(v)
@@ -697,7 +901,7 @@ def corruptions(v):
             yield f"extra item, like the last but {what}", v + t([bad])
 
 
-def blind_spots(vault, src, timeout):
+def blind_spots(vault, src, timeout, runtime):
     """Corrupt what known-good code returns, one way at a time. Return (tried, unnoticed).
 
     Only the larger half of the results is touched: a handful of simple examples would
@@ -708,7 +912,7 @@ def blind_spots(vault, src, timeout):
         kinds.update(dict.fromkeys(what for what, _ in corruptions(value)))
         sizes.append(len(repr(value)))
         return value
-    run_suite(vault, src, timeout=timeout, tamper=record)
+    run_suite(vault, src, timeout=timeout, runtime=runtime, tamper=record)
     tried, unnoticed = 0, []
     for call, (kinds, sizes) in seen.items():
         typical = sorted(sizes)[len(sizes) // 2]
@@ -721,7 +925,7 @@ def blind_spots(vault, src, timeout):
                         example[:] = example or [f"{value!r:.80} became {bad!r:.80}"]
                         return bad
                 return value
-            passed = not run_suite(vault, src, "-x", timeout=timeout, tamper=tamper).failed
+            passed = not run_suite(vault, src, "-x", timeout=timeout, runtime=runtime, tamper=tamper).failed
             tried += bool(example)
             if passed and example:
                 unnoticed.append(f"{call}: {what}, e.g. {example[0]}")
@@ -730,26 +934,37 @@ def blind_spots(vault, src, timeout):
 
 def cmd_audit(a):
     vault, config = open_vault(a.vault)
-    preflight(vault)
+    preflight(vault, config)
+    suffixes = read_adapter(vault)["sources"] if config.get("adapter") else [".py"]
     with tempfile.TemporaryDirectory(prefix="referee-src-") as tmp:
         os.chmod(tmp, 0o755)
         snapshot(source_of(a.good, config)[1], tmp)
+        refuse_ambiguous(vault, config, tmp)
         timeout = config["timeout"]
         start = time.monotonic()
-        base = run_suite(vault, tmp, timeout=timeout)
+        try:
+            runtime = prepare(vault, config, tmp)
+        except SutCrash as e:
+            raise Refused(f"known-good code {e}") from None
+        base = run_suite(vault, tmp, timeout=timeout, runtime=runtime)
         used, allowed = time.monotonic() - start, 0.8 * config["duration"]
         if base.failed or base.passed != set(config["nodes"]):
-            raise Refused(f"known-good code fails its own suite: {sorted(base.failed)}")
+            raise Refused("known-good code fails its own suite: " + json.dumps(
+                {k: v[-600:] for k, v in sorted(base.failed.items())}, indent=1))
         total, alive = 0, []
-        for path in sorted(Path(tmp).rglob("*.py")):
+        for path in sorted(p for p in Path(tmp).rglob("*") if p.is_file() and p.name.endswith(tuple(suffixes))):
             original = path.read_text()
-            for line, what, code in mutants(original):
+            for line, what, code in (mutants if path.suffix == ".py" else text_mutants)(original):
                 path.write_text(code)
+                try:
+                    built = prepare(vault, config, tmp)
+                except SutCrash:
+                    continue        # the compiler noticed, not the suite
                 total += 1
-                if not run_suite(vault, tmp, "-x", timeout=timeout).failed:
+                if not run_suite(vault, tmp, "-x", timeout=timeout, runtime=built).failed:
                     alive.append(f"{path.relative_to(tmp)}:{line} {what}")
             path.write_text(original)
-        tried, unnoticed = blind_spots(vault, tmp, timeout)
+        tried, unnoticed = blind_spots(vault, tmp, timeout, runtime)
     print(f"suite uses {used:.1f}s of the {allowed:.1f}s allowed")
     if used > allowed / 2:
         print("  WARNING: a busy machine could fail honest code; reseal with a longer --duration")
@@ -775,6 +990,11 @@ def main():
         return c
     c = command("seal", cmd_seal, "--tests")
     c.add_argument("--source-dir", default="src")
+    c.add_argument("--language", default="python",
+                   help="python, the name of a folder in adapters/, or the path of your own adapter")
+    c.add_argument("--interface", help="for compiled languages: the functions the tests may call")
+    c.add_argument("--tool", action="append", default=[], metavar="NAME=PATH",
+                   help="where a compiler or runtime is, if it is not on the PATH")
     c.add_argument("--max-attempts", type=int, default=10)
     c.add_argument("--timeout", type=float, default=5.0, help="seconds per call")
     c.add_argument("--duration", type=float, default=30.0,
