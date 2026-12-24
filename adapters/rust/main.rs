@@ -235,8 +235,7 @@ macro_rules! by_value { ($([$($g:tt)*] $t:ty;)*) => { $(
 by_value!([] i8; [] i16; [] i32; [] i64; [] i128; [] isize; [] u8; [] u16; [] u32; [] u64; [] u128; [] usize;
     [] f64; [] f32; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out] VecDeque<T>; [T: In + Out] LinkedList<T>; [T: In + Out, const N: usize] [T; N];
     [T: In + Out + Eq + Hash] HashSet<T>; [T: In + Out + Ord] BTreeSet<T>;
-    [K: In + Out + Eq + Hash, X: In + Out] HashMap<K, X>; [K: In + Out + Ord, X: In + Out] BTreeMap<K, X>;
-    [A: In + Out, B: In + Out] (A, B); [A: In + Out, B: In + Out, C: In + Out] (A, B, C););
+    [K: In + Out + Eq + Hash, X: In + Out] HashMap<K, X>; [K: In + Out + Ord, X: In + Out] BTreeMap<K, X>;);
 impl<'a, T: In + Out> Arg<'a> for &'a T { type Own = T; fn lend(own: &'a mut T) -> &'a T { own } }
 impl<'a, T: In + Out> Arg<'a> for &'a mut T { type Own = T; fn lend(own: &'a mut T) -> &'a mut T { own } }
 impl<'a, T: In + Out> Arg<'a> for &'a [T] { type Own = Vec<T>; fn lend(own: &'a mut Vec<T>) -> &'a [T] { own } }
@@ -252,6 +251,7 @@ macro_rules! tuples { ($(($($t:ident $i:tt),*))*) => { $(
         if x.len() != [$($i),*].len() { return Err(format!("{} items for a tuple of {}", x.len(), [$($i),*].len())) }
         let mut x = x.into_iter();
         Ok(($($t::read(x.next().unwrap())?,)*)) } }
+    impl<'a, $($t: In + Out),*> Arg<'a> for ($($t,)*) { type Own = Self; fn lend(own: &'a mut Self) -> Self { own.clone() } }
     impl<$($t: Out),*> Out for ($($t,)*) { fn out(&self) -> V { V::Seq('t', vec![$(self.$i.out()),*]) } }
     impl<'a, $($t: Arg<'a>),*> Args<'a> for ($($t,)*) { type Own = ($($t::Own,)*);
         fn read(args: Vec<V>) -> Result<Self::Own, String> { <Self::Own as In>::read(V::Seq('t', args)) } }

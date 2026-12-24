@@ -26,6 +26,8 @@ DEFENCES = {
     "js: a Map is not an object": ("out.push('\"m\"')", "out.push('\"d\"')", "returned_map"),
     "js: a throw is not a rejection": ('if (mode === "promise") throw new Unusable("this function threw', 'if (false) throw new Unusable("this function threw', "asked_for"),
     "js: no this for exports": ("types.isModuleNamespaceObject(found) ? undefined : found,", "found,", "this_is_what"),
+    "js: Node picks the file": ("    try {\n      return next(name, context);", "    try {\n      throw new Error();", "ones_node_picks"),
+    "js: only real CommonJS": ("if (common.has(url)) found = require(file);", "found = require(file);", "ones_node_picks"),
     "js: undefined is not null": ("if (v === undefined) return '[\"v\"]';", "if (v === undefined) return 'null';", "undefined_is"),
     "js: tuples are not tied": ("return own(made[rest[0]]);", "return made[rest[0]];", "maps_and_tuples"),
     "rust: Some(None) is not None": ("Some(V::Null) => V::Bad(TWO_NONES)", "Some(V::Null) => V::Null", "nested_options"),

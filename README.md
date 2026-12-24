@@ -71,7 +71,7 @@ A compiler or runtime that does not work in the sandbox is refused, and uses no 
 | Not judged | types: Node removes them unchecked, so also run `tsc` | `Cargo.toml`, features; edition is 2024 |
 | Runs as | the source, in Node: a bundler's output may differ | a release build: overflow wraps |
 
-- JavaScript has one kind of number: `2.0` arrives as `2`, and whole numbers past 2**53 cannot be sent.
+- JavaScript has one kind of number: `2.0` arrives as `2`, a zero below zero as `-0.0`, and whole numbers past 2**53 cannot be sent.
   Tuples arrive as lists. Async functions need `sut.promised("m:f", x)`,
   which wants a promise even for an error.
 - A function that returns nothing gives `sut.undefined`, which is not `None` (that is `null`). A dict arrives

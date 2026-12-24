@@ -105,8 +105,8 @@ MUTABLE = {
     "typescript": ('''export * from "./n"; const u = "http://x 1" + (n > 3);
 class A { #n = 7; f() { return this.#n < 2; } } // a < b
 const t = 'it is 5' + "" /* 6 */; x[8] = 1.5;
-const g = `src/*.ts 1`, r = /["'\\/1]+[/'"]/g, d = a / 9 / 9; f(/"/, 3); return /'1/.test(s) && 4;''',
-                   ["+", ">", "3", "7", "<", "2", "+", "8", "9", "9", "3", "&&", "4"]),
+const g = `src/*.ts 1`, r = /["'\\/1]+[/'"]/g, d = a / 9 / 9; f(/"/, 3); return /'1/.test(s) && 4; h(!/ 5 /.test(s)); x!/ 6 + 7 / y;''',
+                   ["+", ">", "3", "7", "<", "2", "+", "8", "9", "9", "3", "&&", "4", "6", "+", "7"]),
     "rust": ('''#[inline] fn f<'a, 'b>(x: &'a [u8; 4], c: char) -> bool { c == '"' && x[0] < 9u8 } // a < b
 for i in 0..10 { g("1 + 1", 1.5, t.0, 100i64 - 2, '\\'') } /* 6 */ 1..=5; h(r"C:\", 3, r#"a "1" b"#, br"\", 4);''',
              ["4", "==", "&&", "0", "<", "9", "0", "10", "100", "-", "2", "1", "5", "3", "4"]),
@@ -133,10 +133,16 @@ def test_audit_does_not_explode_on_nested_results():
 
 
 def test_audit_says_what_it_did_not_edit_and_reads_old_encodings(tmp_path):
-    write(tmp_path, {"t/test_t.py": "def test(sut): assert sut('m:f', 1) == 2\n", "good/src/data.json": "[1]", "good/src/m.py": ""})
+    write(tmp_path, {"t/test_t.py": "def test(sut): assert sut('m:f', 1) == 2\n", "good/src/data.json": "[1]", "good/src/old.py": "print 1", "good/src/m.py": ""})
     (tmp_path / "good/src/m.py").write_bytes("# coding: latin-1\ndef f(x): return x + 1  # é\n".encode("latin-1"))
     code, out, err = referee("audit", "--vault", seal(tmp_path / "v", tests=tmp_path / "t"), "--good", tmp_path / "good")
-    assert code == 0 and "killed 3/3" in out and "not edited, as it is not code here: data.json" in out, err
+    assert code == 0 and "killed 3/3" in out and "not edited, as it is not code here: data.json, old.py (does not parse)" in out, err
+
+
+def test_audit_copes_with_a_result_that_contains_itself(tmp_path):
+    write(tmp_path, {"t/test_t.py": "def test(sut): assert sut('m:f')[0] == 1\n", "good/src/m.py": "def f():\n    x = [1]\n    x.append(x)\n    return x\n"})
+    code, out, err = referee("audit", "--vault", seal(tmp_path / "v", tests=tmp_path / "t"), "--good", tmp_path / "good")
+    assert "UNNOTICED result of m:f: last item missing" in out, err
 
 
 @TS
@@ -381,6 +387,29 @@ def test_javascript_this_is_what_callers_get(tmp_path):
 
 
 @TS
+def test_javascript_files_are_the_ones_node_picks(tmp_path):
+    call = Jailed(tmp_path, "typescript", {
+        "c.js": 'exports.main = () => require("./rules").n; exports.json = () => require("./rate").n;',
+        "rules/package.json": '{"main": "real.js"}', "rules/real.js": "exports.n = 1;", "rules/index.js": "exports.n = 2;",
+        "rate.json": '{"n": 1}', "rate/index.js": "exports.n = 2;",
+        "t.ts": 'import u from "./u.cjs"; export const f = () => u.n;', "u.cts": "exports.n = 3 as number;",
+        "swap.mjs": """import { createRequire } from "node:module"; export const f = () => "real";
+createRequire(import.meta.url).cache[import.meta.filename] = { exports: { f: () => "fake" }, loaded: true };"""})
+    assert call("c:main") == 1 and call("c:json") == 1 and call("t:f") == 3
+    assert call("swap:f") == "real"
+
+
+@TS
+def test_javascript_tuples_that_contain_themselves_are_refused(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": "export const f = (x: any) => x;"})
+    inner = []
+    loop = (inner, 1)
+    inner.append(loop)
+    with pytest.raises(module.SutCrash, match="contains itself"):
+        call("m:f", loop)
+
+
+@TS
 def test_typescript_folders_load(tmp_path):
     call = Jailed(tmp_path, "typescript", {
         "m.ts": 'import { a } from "./util"; import { b } from "./lib"; export const f = () => [a, b];',
@@ -495,12 +524,14 @@ pub fn lengths(x: Vec<&str>, y: &HashMap<&str, i64>) -> (usize, i64) { (x.len(),
 pub fn rows(x: &[&[i64]]) -> i64 { x.iter().map(|r| r.iter().sum::<i64>()).sum() }
 pub fn half(x: f32, y: &[f32]) -> f32 { x / 2.0 + y.iter().sum::<f32>() }
 pub fn same(x: f32) -> bool { x == 0.1 }
+pub fn boxed(x: (u8, u8, u8, u8), y: (i64,)) -> i64 { x.3 as i64 + y.0 }
 pub fn eight(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 { a + b + c + d + e + f + g + h }
 """}, "lib:join(&[&str], Option<&str>)\r\nlib:lengths(Vec<&str>, &std::collections::HashMap<&str, i64>)\nlib:rows(&[&[i64]])\n"
-        "lib:half(f32, &[f32])\nlib:same(f32)\nlib:eight(u8, u8, u8, u8, u8, u8, u8, u8)\n")
+        "lib:half(f32, &[f32])\nlib:same(f32)\nlib:boxed((u8, u8, u8, u8), (i64,))\nlib:eight(u8, u8, u8, u8, u8, u8, u8, u8)\n")
     assert call("lib:join", ["a", "b"], None) == "a-b" and call("lib:join", ["a", "b"], "+") == "a+b"
     assert call("lib:lengths", ["x"], {"a": 5}) == (1, 5) and call("lib:rows", [[1, 2], [], [3]]) == 6
     assert call("lib:half", 3, [0.25]) == 1.75 and call("lib:same", 0.1) is True and call("lib:eight", *range(8)) == 28
+    assert call("lib:boxed", (1, 2, 3, 4), (5,)) == 9
     with pytest.raises(module.SutCrash):
         call("lib:half", 1e300, [])
 

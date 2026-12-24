@@ -10,17 +10,25 @@ class Unusable extends Error {}         // our problem or a broken promise, neve
 
 const isFile = (path) => fs.statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 
+const common = new Set();               // files that Node runs as CommonJS
+
 // `import "./util"` and `import "./util.js"` both mean util.ts to TypeScript, but not to Node.
 registerHooks({
   resolve(name, context, next) {
-    if (/^\.\.?\//.test(name) && context.parentURL?.startsWith("file:///src/")) {
+    try {
+      return next(name, context);
+    } catch (e) {           // only now, or we would run other files than Node does
+      if (!/^\.\.?\//.test(name) || !context.parentURL?.startsWith("file:///src/")) throw e;
       const path = fileURLToPath(new URL(name, context.parentURL));
-      if (!isFile(path))
-        for (const stem of [path.replace(/\.(m?)js$/, ""), `${path}/index`])
-          for (const end of ENDINGS) if (isFile(stem + end))
-            return next(context.conditions.includes("require") ? stem + end : pathToFileURL(stem + end).href, context);
+      for (const file of [path.replace(/js$/, "ts"), ...ENDINGS.map((end) => path + end), ...ENDINGS.map((end) => `${path}/index${end}`)])
+        if (isFile(file)) return next(context.conditions.includes("require") ? file : pathToFileURL(file).href, context);
+      throw e;
     }
-    return next(name, context);
+  },
+  load(url, context, next) {
+    const loaded = next(url, context);
+    if (loaded.format?.startsWith("commonjs")) common.add(url);
+    return loaded;
   },
 });
 
@@ -66,7 +74,7 @@ function encode(value) {
 
 // Python reuses equal tuples, which nobody can change there. Here they are arrays, which code may
 // change, so each use gets its own.
-const tuples = new WeakSet();
+const tuples = new WeakSet(), open = new Set();
 function own(v) {
   if (!tuples.has(v)) return v;
   const copy = v.map(own);
@@ -82,12 +90,16 @@ function decode(v, made = []) {
     return rest.map((c) => String.fromCodePoint(c)).join("");
   }
   if (tag === "v") return undefined;
-  if (tag === "r") return own(made[rest[0]]);
+  if (tag === "r") {
+    if (open.has(made[rest[0]])) throw new Unusable("a tuple that contains itself");
+    return own(made[rest[0]]);
+  }
   const slot = made.push(undefined) - 1;
   if (tag === "l" || tag === "t") {
     const out = (made[slot] = []);
-    if (tag === "t") tuples.add(out);
+    if (tag === "t") tuples.add(out), open.add(out);
     for (const x of rest) out.push(decode(x, made));
+    open.delete(out);
     return out;
   }
   if (tag === "s") {
@@ -133,9 +145,9 @@ async function find(target) {
   const [, name, path] = /^([^:]+):([^:]+)$/.exec(target) ?? [];
   const file = ENDINGS.map((end) => `/src/${name}${end}`).find((f) => fs.existsSync(f));
   if (!file) throw new Unusable(`there is no module ${name}`);
-  let owner, found = await import(pathToFileURL(file).href);
-  const common = require.cache[file]?.exports;
-  if (common && !types.isModuleNamespaceObject(common)) owner = found = common;     // as m.f() after require
+  const url = pathToFileURL(file).href;
+  let owner, found = await import(url);
+  if (common.has(url)) found = require(file);       // as m.f() after require
   for (const part of path.split(".")) [owner, found] = [types.isModuleNamespaceObject(found) ? undefined : found, found?.[part]];
   if (typeof found !== "function") throw new Unusable(`${name} exports no function ${path}`);
   return (args) => Reflect.apply(found, owner, args);

@@ -895,6 +895,7 @@ def text_mutants(code, skip):
 def corruptions(v, depth=0):
     """Yield (what, wrong version of v): mistakes in a result, whatever code might cause them.
     Below the third level it only goes into last items, or their number would explode."""
+    if depth > 20: return           # it may contain itself
     t = type(v)
     if v is None or v is undefined:
         yield f"0 instead of {v}", 0
@@ -902,7 +903,7 @@ def corruptions(v, depth=0):
         yield f"{not v} instead of {v}", not v
     elif t is int or t is float:
         yield "1 too big", v + 1 if v + 1 != v else v * 1.001
-        yield "1000 too big", v + 1000 if v + 1000 != v else v * 2
+        yield "1000 too big", v + 1000 if v + 1000 != v else v / 2
     elif t is str:
         yield "extra character", v + "x"
         if v: yield "last character missing", v[:-1]
@@ -928,6 +929,11 @@ def corruptions(v, depth=0):
             if depth < 3: yield f"extra item, like the last but {what}", v + t([bad])
 
 
+def differ(a, b):
+    try: return a != b
+    except RecursionError: return a is not b        # they contain themselves
+
+
 def blind_spots(vault, src, timeout, runtime):
     """Corrupt what known-good code returns, one way at a time. Return (tried, unnoticed).
 
@@ -947,7 +953,7 @@ def blind_spots(vault, src, timeout, runtime):
         def tamper(this, value):
             if this == call and len(repr(value)) >= typical:
                 bad = dict(corruptions(value)).get(what, value)
-                if bad != value:
+                if differ(bad, value):
                     example[:] = example or [f"{value!r:.80} became {bad!r:.80}"]
                     return bad
             return value
@@ -984,6 +990,11 @@ def cmd_audit(a):
         others = [str(p.relative_to(tmp)) for p in files if p not in sources]
         for path in sources:
             original = path.read_bytes()
+            try:
+                if find is mutants: ast.parse(original)
+            except (SyntaxError, ValueError):       # the suite passed, so nothing imports it
+                others.append(f"{path.relative_to(tmp)} (does not parse)")
+                continue
             for line, what, code in find(original):
                 path.write_bytes(code if isinstance(code, bytes) else code.encode("utf-8", "surrogateescape"))
                 try:
