@@ -40,14 +40,14 @@ function encode(value) {
     seen.set(v, seen.size);
     const proto = Object.getPrototypeOf(v), keys = Reflect.ownKeys(v), out = [];
     if (Array.isArray(v) && proto === Array.prototype) {
-      if (keys.length !== v.length + 1) throw new Unusable("an array with holes or extra properties");
+      if (keys.length !== v.length + 1 || !keys.every((k, i) => k === (i < v.length ? String(i) : "length"))) throw new Unusable("an array with holes or extra properties");
       out.push('"l"');
       for (let i = 0; i < v.length; i++) out.push(enc(v[i]));
     } else if (proto === Set.prototype && !keys.length) {
       out.push('"s"');
       for (const x of v) out.push(enc(x));
     } else if (proto === Map.prototype && !keys.length) {
-      out.push('"d"');
+      out.push('"m"');
       for (const [k, x] of v) out.push(`[${enc(k)},${enc(x)}]`);
     } else if (proto === Object.prototype || proto === null) {
       out.push('"d"');
@@ -137,22 +137,23 @@ async function find(target) {
 }
 
 async function answer(line) {
-  const [mode, target, given] = parse(line);
+  let [mode, target, given] = parse(line);
   const [args, named] = decode(given);
   if (Object.keys(named).length) throw new Unusable("JavaScript has no named arguments");
   const call = await find(target);      // outside the try: broken code is not an expected error
   let value;
   try {
     value = call(args);
-    if (mode === "promise") {
-      if (!(value instanceof Promise)) throw new Unusable("this function did not return a promise");
+    if (mode === "promise" && value instanceof Promise) {
+      mode = "promised";
       value = await value;
     }
   } catch (e) {
-    if (e instanceof Unusable) throw e;
+    if (mode === "promise") throw new Unusable("this function threw at once, and returned no promise to reject");
     return `{"error":${encode(describe(e))}}`;
   }
-  if (mode !== "promise" && value instanceof Promise) {
+  if (mode === "promise") throw new Unusable("this function did not return a promise");
+  if (mode !== "promised" && value instanceof Promise) {
     value.catch(() => {});
     throw new Unusable("this function returned a promise; call it with sut.promised");
   }

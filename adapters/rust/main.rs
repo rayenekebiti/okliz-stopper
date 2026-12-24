@@ -142,7 +142,7 @@ fn encode(v: &V, out: &mut String) -> Result<(), String> {
             for (k, x) in items { out.push_str(",["); encode(k, out)?; out.push(','); encode(x, out)?; out.push(']') }
             out.push(']');
         }
-        V::Err(_) => return Err("an Err inside a result is not plain data".into()),
+        V::Err(_) => return Err(NOT_DATA.into()),
         V::Bad(why) => return Err((*why).into()),
     }
     Ok(())
@@ -154,6 +154,10 @@ const TWO_NONES: &str = "None and Some(None), or Some(()), would both be None in
 trait In: Clone { fn read(v: V) -> Result<Self, String>; }
 trait Out { fn out(&self) -> V; }
 
+/// Only the outermost `Err` is the function's error: `Ok(Err(..))` and `Some(Err(..))` succeeded.
+fn inside(v: V) -> V { if let V::Err(_) = v { V::Bad(NOT_DATA) } else { v } }
+const NOT_DATA: &str = "an Err inside a result is not plain data";
+
 macro_rules! whole { ($($t:ty)*) => { $(
     impl In for $t { fn read(v: V) -> Result<Self, String> { match v {
         V::Int(n) => n.parse().map_err(|_| format!("{n} does not fit {}", stringify!($t))), _ => Err(concat!("not a whole number for ", stringify!($t)).into()) } } }
@@ -163,6 +167,13 @@ whole!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
 
 impl In for f64 { fn read(v: V) -> Result<Self, String> { match v {
     V::Float(x) => Ok(x), V::Int(n) if n.parse().is_ok_and(|n: i64| n.unsigned_abs() <= 1 << 53) => Ok(n.parse().unwrap()), _ => Err("not an f64".into()) } } }
+/// The nearest one, as when Rust reads the same digits in source code.
+impl In for f32 { fn read(v: V) -> Result<Self, String> {
+    let x = f64::read(v)? as f32;
+    if x.is_finite() { Ok(x) } else { Err("too large for an f32".into()) } } }
+/// Borrowed inside something else. Their owner is never freed: a call is short, and so is this process.
+impl In for &'static str { fn read(v: V) -> Result<Self, String> { String::read(v).map(|s| &*s.leak()) } }
+impl<T: In + 'static> In for &'static [T] { fn read(v: V) -> Result<Self, String> { Vec::read(v).map(|x| &*x.leak()) } }
 impl In for bool { fn read(v: V) -> Result<Self, String> { if let V::Bool(b) = v { Ok(b) } else { Err("not a bool".into()) } } }
 impl In for String { fn read(v: V) -> Result<Self, String> { if let V::Str(s) = v { Ok(s) } else { Err("not text".into()) } } }
 impl In for char { fn read(v: V) -> Result<Self, String> {
@@ -194,8 +205,8 @@ impl<T: Out> Out for VecDeque<T> { fn out(&self) -> V { V::Seq('l', self.iter().
 impl<T: Out> Out for [T] { fn out(&self) -> V { V::Seq('l', self.iter().map(T::out).collect()) } }
 impl<T: Out> Out for Vec<T> { fn out(&self) -> V { self[..].out() } }
 impl<T: Out, const N: usize> Out for [T; N] { fn out(&self) -> V { self[..].out() } }
-impl<T: Out> Out for Option<T> { fn out(&self) -> V { match self.as_ref().map(T::out) { None => V::Null, Some(V::Null) => V::Bad(TWO_NONES), Some(v) => v } } }
-impl<T: Out, E: std::fmt::Display> Out for Result<T, E> { fn out(&self) -> V { match self { Ok(x) => x.out(), Err(e) => V::Err(e.to_string()) } } }
+impl<T: Out> Out for Option<T> { fn out(&self) -> V { match self.as_ref().map(T::out) { None => V::Null, Some(V::Null) => V::Bad(TWO_NONES), Some(v) => inside(v) } } }
+impl<T: Out, E: std::fmt::Display> Out for Result<T, E> { fn out(&self) -> V { match self { Ok(x) => inside(x.out()), Err(e) => V::Err(e.to_string()) } } }
 
 macro_rules! sets { ($($t:ident: $($b:path),*;)*) => { $(
     impl<T: In $(+ $b)*> In for $t<T> { fn read(v: V) -> Result<Self, String> { match v {
@@ -218,7 +229,7 @@ macro_rules! by_value { ($([$($g:tt)*] $t:ty;)*) => { $(
     impl<'a, $($g)*> Arg<'a> for $t { type Own = $t; fn lend(own: &'a mut $t) -> $t { own.clone() } }
 )* } }
 by_value!([] i8; [] i16; [] i32; [] i64; [] i128; [] isize; [] u8; [] u16; [] u32; [] u64; [] u128; [] usize;
-    [] f64; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out] VecDeque<T>; [T: In + Out, const N: usize] [T; N];
+    [] f64; [] f32; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out] VecDeque<T>; [T: In + Out, const N: usize] [T; N];
     [T: In + Out + Eq + Hash] HashSet<T>; [T: In + Out + Ord] BTreeSet<T>;
     [K: In + Out + Eq + Hash, X: In + Out] HashMap<K, X>; [K: In + Out + Ord, X: In + Out] BTreeMap<K, X>;
     [A: In + Out, B: In + Out] (A, B); [A: In + Out, B: In + Out, C: In + Out] (A, B, C););
@@ -243,7 +254,7 @@ macro_rules! tuples { ($(($($t:ident $i:tt),*))*) => { $(
     impl<'a, $($t: Arg<'a>,)* R, F: FnOnce($($t),*) -> R> Call<'a, ($($t,)*), R> for F {
         fn call(self, own: &'a mut ($($t::Own,)*)) -> R { self($($t::lend(&mut own.$i)),*) } }
 )* } }
-tuples!((A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3) (A 0, B 1, C 2, D 3, E 4) (A 0, B 1, C 2, D 3, E 4, G 5));
+tuples!((A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3) (A 0, B 1, C 2, D 3, E 4) (A 0, B 1, C 2, D 3, E 4, G 5) (A 0, B 1, C 2, D 3, E 4, G 5, H 6) (A 0, B 1, C 2, D 3, E 4, G 5, H 6, I 7));
 impl Args<'_> for () { type Own = (); fn read(args: Vec<V>) -> Result<(), String> { if args.is_empty() { Ok(()) } else { Err("it takes no arguments".into()) } } }
 impl<'a, R, F: FnOnce() -> R> Call<'a, (), R> for F { fn call(self, _: &'a mut ()) -> R { self() } }
 

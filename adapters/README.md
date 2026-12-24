@@ -47,7 +47,7 @@ them), and optionally `promise`. Containers carry a tag:
 |---|---|
 | `["l", ...]` `["t", ...]` `["s", ...]` | list, tuple, set |
 | `["d", [key, value], ...]` | dict |
-| `["m", [key, value], ...]` | `sut.Map`: a dict that should arrive as a map type, where a language has two |
+| `["m", [key, value], ...]` | `sut.Map`: a map type, where a language also has objects with text keys |
 | `["v"]` | JavaScript's `undefined` |
 | `["r", n]` | the `n`th container again, counting from 0 in the order they open |
 | `["u", code, ...]` | text holding half a surrogate pair |

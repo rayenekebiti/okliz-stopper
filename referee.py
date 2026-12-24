@@ -39,7 +39,12 @@ class Undefined:            # JavaScript's, which is not the same as None
     def __bool__(self): return False
     def __repr__(self): return "undefined"
 undefined = Undefined()
-class Map(dict): pass       # a dict that must arrive as a Map, where that differs from an object
+class Map(dict):            # JavaScript's too. Dicts with text keys, or none, are its objects
+    __hash__ = None
+    def __repr__(self): return f"Map({dict.__repr__(self)})"
+    def __ne__(self, other): return not self == other
+    def __eq__(self, other):
+        return dict.__eq__(self, other) and (type(other) is Map or not all(type(k) is str for k in self))
 def enc(v, seen=None):
     t = type(v)             # compared with `is`: a metaclass can make == say yes to anything
     if v is None or t is bool or t is int or t is float: return v
@@ -856,7 +861,7 @@ def mutants(code):
             edits.append(("operator", lambda n: setattr(n, "op", SWAPS[type(n.op)]())))
         elif isinstance(node, ast.Constant) and type(node.value) is int:
             edits.append(("constant+1", lambda n: setattr(n, "value", n.value + 1)))
-        elif isinstance(node, ast.Return) and node.value is not None:
+        elif isinstance(node, ast.Return) and not (node.value is None or isinstance(node.value, ast.Constant) and node.value.value is None):
             edits.append(("return None", lambda n: setattr(n, "value", ast.Constant(None))))
         for what, edit in edits:
             t = copy.deepcopy(tree)
@@ -899,13 +904,13 @@ def corruptions(v):
     elif t is set:
         yield "extra item", v | {"junk"}
         if v: yield "item missing", v - {min(v, key=repr)}
-    elif t is dict:
-        yield "extra key", {**v, "junk": None}
+    elif t is dict or t is Map:
+        yield "extra key", t({**v, "junk": None})
         if v:
             last = list(v)[-1]
-            yield "key missing", {k: x for k, x in v.items() if k != last}
+            yield "key missing", t({k: x for k, x in v.items() if k != last})
             for what, bad in corruptions(v[last]):
-                yield f"last value {what}", {**v, last: bad}
+                yield f"last value {what}", t({**v, last: bad})
     elif not v:
         yield "an item in an empty list", t([None])
     else:
@@ -928,7 +933,8 @@ def blind_spots(vault, src, timeout, runtime):
         for what, _ in corruptions(value):
             seen.setdefault((call, what), []).append(len(repr(value)))
         return value
-    run_suite(vault, src, timeout=timeout, runtime=runtime, seed=seed, tamper=record)
+    if failed := run_suite(vault, src, timeout=timeout, runtime=runtime, seed=seed, tamper=record).failed:
+        raise Refused(f"known-good code failed the second time: {sorted(failed)}")
     tried, unnoticed = 0, []
     for (call, what), sizes in seen.items():
         typical = sorted(sizes)[len(sizes) // 2]

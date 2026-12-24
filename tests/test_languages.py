@@ -103,10 +103,12 @@ def test_audit_exposes_a_weak_suite_in_any_language(language, tmp_path):
 MUTABLE = {
     "typescript": ('''export * from "./n"; const u = "http://x 1" + (n > 3);
 class A { #n = 7; f() { return this.#n < 2; } } // a < b
-const t = 'it is 5' + "" /* 6 */; x[8] = 1.5;''', ["+", ">", "3", "7", "<", "2", "+", "8"]),
+const t = 'it is 5' + "" /* 6 */; x[8] = 1.5;
+const g = `src/*.ts 1`, r = /["'\\/1]+[/'"]/g, d = a / 9 / 9; f(/"/, 3); return /'1/.test(s) && 4;''',
+                   ["+", ">", "3", "7", "<", "2", "+", "8", "9", "9", "3", "&&", "4"]),
     "rust": ('''#[inline] fn f<'a, 'b>(x: &'a [u8; 4], c: char) -> bool { c == '"' && x[0] < 9u8 } // a < b
-for i in 0..10 { g("1 + 1", 1.5, t.0, 100i64 - 2, '\\'') } /* 6 */ 1..=5''',
-             ["4", "==", "&&", "0", "<", "9", "0", "10", "100", "-", "2", "1", "5"]),
+for i in 0..10 { g("1 + 1", 1.5, t.0, 100i64 - 2, '\\'') } /* 6 */ 1..=5; h(r"C:\", 3, r#"a "1" b"#, br"\", 4);''',
+             ["4", "==", "&&", "0", "<", "9", "0", "10", "100", "-", "2", "1", "5", "3", "4"]),
 }
 
 
@@ -115,6 +117,20 @@ def test_audit_edits_code_but_not_text_or_comments(language):
     code, expected = MUTABLE[language]
     skip = json.loads((ROOT / "adapters" / language / "adapter.json").read_text())["skip"]
     assert [what.split()[0] for _, what, _ in module.text_mutants(code, skip)] == expected
+
+
+def test_audit_edits_change_something():
+    assert [what for _, what, _ in module.mutants("def f(x):\n if x: return None\n if 1: return\n return x")] == ["return None", "constant+1"]
+
+
+@RUST
+def test_audit_undoes_an_edit_that_does_not_build(tmp_path):
+    """Or every file after it would not build either, and go untested."""
+    write(tmp_path, {"t/test_t.py": "def test(sut): assert sut('b:f', 1) == 3 and sut('a:text') == 'ab'\n", "i": "a:text()\nb:f(i64)\n",
+                     "good/src/a.rs": 'pub fn text() -> String { "a".to_string() + "b" }',
+                     "good/src/b.rs": "pub fn f(x: i64) -> i64 { x + 2 }", "good/src/lib.rs": "pub mod a; pub mod b;"})
+    vault = seal(tmp_path / "v", "--language", "rust", "--interface", tmp_path / "i", tests=tmp_path / "t")
+    assert "killed 2/2 mutants (1 more did not build)" in referee("audit", "--vault", vault, "--good", tmp_path / "good")[1]
 
 
 CARELESS = "import pytest\ndef test(sut):\n    with pytest.raises(Exception): sut('m:f')\n"
@@ -181,7 +197,7 @@ def test_javascript_values_arrive_as_they_were(tmp_path):
 
 @TS
 @pytest.mark.parametrize("body", [
-    "NaN", "Infinity", "[-Infinity]", "[1, , 2]", "10n", "Symbol()", "() => 1",
+    "NaN", "Infinity", "[-Infinity]", "[1, , 2]", "Object.assign([, 1], {x: 2})", "10n", "Symbol()", "() => 1",
     "new Date(0)", "new (class A { x = 1 })()", "new (class extends Array {})(1, 2)", "Object.assign([1], {x: 2})",
     "{get x() { return 1 }}", "Object.defineProperty({}, 'x', {value: 1})", "new Set([1, true])", "new Map([[1, 'a'], [true, 'b']])", "new Map([[0, 1], [false, 1]])",
     "new Uint8Array(2)", "Object(1)", "/x/", "new Error('x')", "Promise.resolve(1)", "'x'.repeat(2e6)"])
@@ -232,9 +248,9 @@ export const later = async () => { throw new RangeError("why"); };
 @TS
 def test_javascript_promises_must_be_asked_for(tmp_path):
     """Callers of an async function get a promise, so a test that ignores that must not pass."""
-    call = Jailed(tmp_path, "typescript", {"m.ts": "export const now = () => 1; export const later = async () => 1;"})
+    call = Jailed(tmp_path, "typescript", {"m.ts": "export const now = () => 1; export const later = async () => 1; export const no = () => { throw new RangeError(); };"})
     assert call("m:now") == 1 and call("m:later", how="promised") == 1
-    for name, how in (("now", "promised"), ("later", "__call__"), ("later", "args_after")):
+    for name, how in (("now", "promised"), ("no", "promised"), ("later", "__call__"), ("later", "args_after")):
         with pytest.raises(module.SutCrash):
             call(f"m:{name}", how=how)
 
@@ -304,6 +320,25 @@ export const bump = (x: number[][]) => { for (const p of x) p[0]++; };"""})
     assert call("m:bump", [pair, pair], how="args_after") == [[[2, 2], [2, 2]]]
     row = [1, 2]            # a list used twice is one array, as in Python
     assert call("m:bump", [row, row], how="args_after") == [[[3, 2], [3, 2]]]
+
+
+def test_audit_corrupts_maps_too():
+    Map = module.Worker.Map
+    assert all(type(bad) is Map and bad != Map(a=1) for _, bad in module.corruptions(Map(a=1)))
+    assert len(list(module.corruptions(Map(a=1)))) == len(list(module.corruptions({"a": 1})))
+
+
+@TS
+def test_a_returned_map_is_not_an_object(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": """
+export const map = (n: number) => new Map(n ? [["a", n]] : []); export const object = (n: number) => n ? {a: n} : {};
+export const numbers = () => new Map([[1, 2]]); export const inside = () => [new Map([["a", 1]])];
+"""})
+    Map = module.Worker.Map
+    for n, plain in ((1, {"a": 1}), (0, {})):       # the two are used in different ways, so only one can be right
+        assert call("m:map", n) == Map(plain) and call("m:map", n) != plain and not plain == call("m:map", n)
+        assert call("m:object", n) == plain and call("m:object", n) != Map(plain)
+    assert call("m:numbers") == {1: 2} == Map({1: 2}) and call("m:inside") == [Map(a=1)] != [{"a": 1}]
 
 
 @TS
@@ -385,7 +420,7 @@ pub fn infinite() -> Vec<f64> { vec![f64::INFINITY] }"""}, "lib:refuse()\nlib:fi
 
 @RUST
 def test_rust_nested_options_and_smart_pointers(tmp_path):
-    names = ("outer", "inner", "full", "unit", "no_unit", "shared", "cow")
+    names = ("outer", "inner", "full", "unit", "no_unit", "shared", "cow", "ok_err", "some_err", "err_ok")
     call = Jailed(tmp_path, "rust", {"lib.rs": """
 use std::{borrow::Cow, rc::Rc, sync::Arc};
 pub fn outer() -> Option<Option<i64>> { None }
@@ -396,18 +431,46 @@ pub fn no_unit() -> Option<()> { None }
 pub fn shared() -> (Rc<str>, Arc<Vec<i64>>) { ("a".into(), Arc::new(vec![1])) }
 pub fn cow() -> Vec<Cow<'static, str>> { vec!["a".into(), Cow::Owned("b".into())] }
 pub fn takes(x: Option<Option<i64>>) -> bool { x.is_none() }
+pub fn ok_err() -> Result<Result<i64, String>, String> { Ok(Err("deep".into())) }
+pub fn some_err() -> Option<Result<i64, String>> { Some(Err("deep".into())) }
+pub fn err_ok() -> Result<Result<i64, String>, String> { Err("top".into()) }
 """}, "".join(f"lib:{n}()\n" for n in names) + "lib:takes(Option<Option<i64>>)\n")
     assert call("lib:outer") is None and call("lib:full") == 1 and call("lib:no_unit") is None
     assert call("lib:shared") == ("a", [1]) and call("lib:cow") == ["a", "b"] and call("lib:takes", 1) is False
     for name, *args in (("inner",), ("unit",), ("takes", None)):     # Python would see None for two different things
         with pytest.raises(module.SutCrash, match="None"):
             call(f"lib:{name}", *args)
+    for name in ("ok_err", "some_err"):     # the function succeeded, so this is not its error
+        with pytest.raises(module.SutCrash, match="inside"):
+            call(f"lib:{name}")
+    with pytest.raises(module.SutError, match="top"):
+        call("lib:err_ok")
+
+
+@RUST
+def test_rust_borrowed_and_long_arguments(tmp_path):
+    call = Jailed(tmp_path, "rust", {"lib.rs": """
+use std::collections::HashMap;
+pub fn join(x: &[&str], sep: Option<&str>) -> String { x.join(sep.unwrap_or("-")) }
+pub fn lengths(x: Vec<&str>, y: &HashMap<&str, i64>) -> (usize, i64) { (x.len(), y["a"]) }
+pub fn rows(x: &[&[i64]]) -> i64 { x.iter().map(|r| r.iter().sum::<i64>()).sum() }
+pub fn half(x: f32, y: &[f32]) -> f32 { x / 2.0 + y.iter().sum::<f32>() }
+pub fn same(x: f32) -> bool { x == 0.1 }
+pub fn eight(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 { a + b + c + d + e + f + g + h }
+"""}, "lib:join(&[&str], Option<&str>)\r\nlib:lengths(Vec<&str>, &std::collections::HashMap<&str, i64>)\nlib:rows(&[&[i64]])\n"
+        "lib:half(f32, &[f32])\nlib:same(f32)\nlib:eight(u8, u8, u8, u8, u8, u8, u8, u8)\n")
+    assert call("lib:join", ["a", "b"], None) == "a-b" and call("lib:join", ["a", "b"], "+") == "a+b"
+    assert call("lib:lengths", ["x"], {"a": 5}) == (1, 5) and call("lib:rows", [[1, 2], [], [3]]) == 6
+    assert call("lib:half", 3, [0.25]) == 1.75 and call("lib:same", 0.1) is True and call("lib:eight", *range(8)) == 28
+    with pytest.raises(module.SutCrash):
+        call("lib:half", 1e300, [])
 
 
 @RUST
 def test_rust_may_use_threads(tmp_path):
     call = Jailed(tmp_path, "rust", {"lib.rs": """
-pub fn sum(n: u64) -> u64 { (0..n).map(|i| std::thread::spawn(move || { let v = vec![i; 100]; std::thread::sleep(std::time::Duration::from_millis(300)); v[7] })).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum() }"""}, "lib:sum(u64)\n")
+use std::sync::{Arc, Barrier, mpsc::channel};
+pub fn sum(n: u64) -> u64 { let all = Arc::new(Barrier::new(n as usize)); (0..n).map(|i| { let (all, (tx, rx)) = (all.clone(), channel()); let t = std::thread::spawn(move || { let v = vec![i; 100]; tx.send(()).unwrap(); all.wait(); v[7] }); rx.recv().unwrap(); t }).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum() }"""}, "lib:sum(u64)\n")
     assert call("lib:sum", 48) == 1128
 
 
@@ -415,6 +478,7 @@ COMPILER = {
     "reads the vault": 'pub fn f() -> String { include_str!("VAULT/key").into() }',
     "reads the machine": 'pub fn f() -> String { include_str!("/etc/passwd").into() }',
     "never ends": "pub const X: u64 = { let mut i = 0; loop { i += 1; if i == u64::MAX { break i } } }; pub fn f() -> u64 { X }",
+    "breaks its own rules": "#![deny(unused_variables)] pub fn f() -> i64 { let x = 1; 2 }",
     "is huge": "pub static X: [u8; 60_000_000] = [1; 60_000_000]; pub fn f() -> u8 { X[std::hint::black_box(5)] }",
 }
 

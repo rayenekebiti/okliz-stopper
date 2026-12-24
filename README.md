@@ -72,17 +72,25 @@ A compiler or runtime that does not work in the sandbox is refused, and uses no 
 | Runs as | the source, in Node: a bundler's output may differ | a release build: overflow wraps |
 
 - JavaScript has one kind of number: `2.0` arrives as `2`, and whole numbers past 2**53 cannot be sent.
-  Tuples arrive as lists. Async functions need `sut.promised("m:f", x)`.
+  Tuples arrive as lists. Async functions need `sut.promised("m:f", x)`,
+  which wants a promise even for an error.
 - A function that returns nothing gives `sut.undefined`, which is not `None` (that is `null`). A dict arrives
-  as an object, or as a `Map` if a key is not text; `sut.Map({"a": 1})` always arrives as a `Map`.
+  as an object, or as a `Map` if a key is not text; `sut.Map({"a": 1})` always arrives as a `Map`. Results
+  are compared the same way: a returned `Map` equals `sut.Map({"a": 1})`, not `{"a": 1}`, and an empty one
+  equals `sut.Map()`, not `{}`.
+- `isa("RangeError")` is false for the messages Node itself uses when it runs out of room, such as
+  `Invalid string length`, even if the submission wrote them.
 - An error in the background, such as in a promise nobody awaits, fails the test if it happens before the
   next answer. One from a timer that fires later is not seen.
 - Rust functions need the types of their arguments, so list them in the interface file, one per line:
-  `intervals:merge(&[[i64; 2]])`. A Rust tuple arrives as a tuple, an array or `Vec` as a list. `None` and
+  `intervals:merge(&[[i64; 2]])`. They may use whole numbers, `f64`, `f32` (it gets the nearest value), `bool`,
+  `char`, text, `Option`, tuples of up to 8, arrays, slices and the standard lists, maps and sets, with at
+  most 8 arguments; for anything else the build fails, which `audit` shows. A Rust tuple arrives as a tuple, an array or `Vec` as a list. `None` and
   `Some(None)` would look the same to a test, so the second is refused.
 - Cargo does not run, so `env!("CARGO_PKG_VERSION")` and files outside `--source-dir` do not exist.
 - Submissions in any language may have at most about 60 threads and processes at once.
-- `audit` cannot parse these languages, so its edits to the code are cruder. Expect a few harmless survivors,
+- `audit` cannot parse these languages, so its edits to the code are cruder, and leave JavaScript
+  template strings alone. Expect a few harmless survivors,
   and some mistakes that only a build or a load notices.
 
 **Never `import` agent code in a sealed test.** That puts it back inside the judge.
