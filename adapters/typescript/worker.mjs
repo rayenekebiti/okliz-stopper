@@ -7,15 +7,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ENDINGS = [".ts", ".mts", ".js", ".mjs"];
 class Unusable extends Error {}         // our problem or a broken promise, never an answer
 
+const isFile = (path) => fs.statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+
 // `import "./util"` and `import "./util.js"` both mean util.ts to TypeScript, but not to Node.
 registerHooks({
   resolve(name, context, next) {
     if (/^\.\.?\//.test(name) && context.parentURL?.startsWith("file:///src/")) {
       const path = fileURLToPath(new URL(name, context.parentURL));
-      if (!fs.existsSync(path)) {
-        const stem = path.replace(/\.(m?)js$/, "");
-        for (const end of ENDINGS) if (fs.existsSync(stem + end)) return next(pathToFileURL(stem + end).href, context);
-      }
+      if (!isFile(path))
+        for (const stem of [path.replace(/\.(m?)js$/, ""), `${path}/index`])
+          for (const end of ENDINGS) if (isFile(stem + end)) return next(pathToFileURL(stem + end).href, context);
     }
     return next(name, context);
   },
@@ -33,6 +34,7 @@ function encode(value) {
       // Past 2**53 the digits JavaScript prints are rounded, so send a float, not a whole number.
       return Number.isInteger(v) && !Number.isSafeInteger(v) && !String(v).includes("e") ? `${v}.0` : String(v);
     }
+    if (v === undefined) return '["v"]';
     if (typeof v !== "object") throw new Unusable(`a ${typeof v} is not plain data`);
     if (seen.has(v)) return `["r",${seen.get(v)}]`;
     seen.set(v, seen.size);
@@ -60,6 +62,16 @@ function encode(value) {
   return enc(value);
 }
 
+// Python reuses equal tuples, which nobody can change there. Here they are arrays, which code may
+// change, so each use gets its own.
+const tuples = new WeakSet();
+function own(v) {
+  if (!tuples.has(v)) return v;
+  const copy = v.map(own);
+  tuples.add(copy);
+  return copy;
+}
+
 function decode(v, made = []) {
   if (!Array.isArray(v)) return v;
   const [tag, ...rest] = v;
@@ -67,10 +79,12 @@ function decode(v, made = []) {
     if (rest.some((c, i) => i && isPair(rest[i - 1], c))) throw new Unusable("JavaScript would merge two halves of a character");
     return rest.map((c) => String.fromCodePoint(c)).join("");
   }
-  if (tag === "r") return made[rest[0]];
+  if (tag === "v") return undefined;
+  if (tag === "r") return own(made[rest[0]]);
   const slot = made.push(undefined) - 1;
   if (tag === "l" || tag === "t") {
     const out = (made[slot] = []);
+    if (tag === "t") tuples.add(out);
     for (const x of rest) out.push(decode(x, made));
     return out;
   }
@@ -79,9 +93,9 @@ function decode(v, made = []) {
     for (const x of rest) out.add(decode(x, made));
     return out;
   }
-  // Text keys make an object, anything else needs a Map.
+  // Text keys make an object, anything else needs a Map. Tests can ask for one with sut.Map.
   const isText = (k) => typeof k === "string" || (Array.isArray(k) && k[0] === "u");
-  if (rest.every(([k]) => isText(k))) {
+  if (tag === "d" && rest.every(([k]) => isText(k))) {
     const out = (made[slot] = {});
     for (const [k, x] of rest)       // not out[k] = ..., which is special for "__proto__"
       Object.defineProperty(out, decode(k, made), { value: decode(x, made), enumerable: true, writable: true, configurable: true });
@@ -100,13 +114,14 @@ function parse(line) {
 }
 
 const REAL = new Map([Error, RangeError, TypeError, SyntaxError, ReferenceError, EvalError, URIError, AggregateError].map((c) => [c.prototype, c.name]));
+const NO_ROOM = /^(Maximum call stack size exceeded|Maximum BigInt size exceeded|Invalid string length|(Set|Map) maximum size exceeded|Array buffer allocation failed)$/;
 function describe(e) {
   if (e === null || typeof e !== "object") return [typeof e, String(e), []];
   const parents = [];
   for (let p = Object.getPrototypeOf(e); p; p = Object.getPrototypeOf(p)) if (REAL.has(p)) parents.push(REAL.get(p));
   const message = String(e.message ?? e);
-  // Endless recursion is a RangeError too, but never the one a test hopes for.
-  if (parents[0] === "RangeError" && message === "Maximum call stack size exceeded") return ["StackOverflow", message, []];
+  // Running out of room is a RangeError too, but never the one a test hopes for.
+  if (parents[0] === "RangeError" && NO_ROOM.test(message)) return ["OutOfRoom", message, []];
   const real = REAL.get(Object.getPrototypeOf(e));
   return [real ?? `custom.${e.constructor?.name}`, message, parents];
 }
@@ -144,34 +159,27 @@ async function answer(line) {
   return `{"ok":${encode(mode === "args" ? args : value)}}`;
 }
 
-let waiting = Buffer.alloc(0);
-const chunk = Buffer.alloc(1 << 16);
-function nextLine() {
-  const parts = [waiting];
-  for (;;) {
-    const last = parts[parts.length - 1], end = last.indexOf(10);
-    if (end >= 0) {
-      parts[parts.length - 1] = last.subarray(0, end);
-      waiting = Buffer.from(last.subarray(end + 1));
-      return Buffer.concat(parts).toString();
-    }
-    const n = fs.readSync(3, chunk);
-    if (!n) process.exit(0);
-    parts.push(Buffer.from(chunk.subarray(0, n)));
-  }
-}
 function send(text) {
   const data = Buffer.from(text + "\n");
   for (let at = 0; at < data.length; ) at += fs.writeSync(4, data, at);
 }
 
-for (;;) {
-  const line = nextLine();
+// Whatever a call left running gets a turn before its answer counts, and goes on until the next
+// request. If it fails, Node ends this process, as it would in production.
+const later = setImmediate;
+let parts = [];
+for await (const chunk of fs.createReadStream(null, { fd: 3 })) {
+  parts.push(chunk);
+  if (chunk.at(-1) !== 10) continue;    // the referee waits for each answer, so lines never overlap
+  const line = Buffer.concat(parts).toString();
+  parts = [];
   let reply;
   try {
     reply = await answer(line);
   } catch (e) {                         // includes code that does not load, and results too deep to send
     reply = `{"bad":${JSON.stringify(String(e?.message ?? e).slice(0, 2000))}}`;
   }
+  await new Promise((done) => later(done));
   send(reply);
 }
+process.exit(0);

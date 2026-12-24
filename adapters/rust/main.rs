@@ -1,17 +1,20 @@
 // Answers the referee's requests by calling the functions listed in the interface file. It is
 // compiled together with the submission. adapters/README.md describes the protocol.
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::Hash;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::Arc;
 
 include!("/tmp/calls.rs");
 
 /// A value on its way in or out.
 #[derive(Clone)]
-enum V { Null, Bool(bool), Int(i128), Raw(String), Float(f64), Str(String), Seq(char, Vec<V>), Map(Vec<(V, V)>), Err(String) }
+enum V { Null, Bool(bool), Int(String), Float(f64), Str(String), Seq(char, Vec<V>), Map(Vec<(V, V)>), Err(String), Bad(&'static str) }
 
 // ------------------------------------------------------------ JSON, as Python writes it
 
@@ -82,7 +85,7 @@ fn decode(j: J, made: &mut Vec<Option<V>>, shared: bool) -> Result<V, String> {
         J::Bool(b) => return Ok(V::Bool(b)),
         J::Str(s) => return Ok(V::Str(s)),
         J::Num(n) if n.contains(['.', 'e', 'E']) => return n.parse().map(V::Float).map_err(|_| n),
-        J::Num(n) => return n.parse().map(V::Int).map_err(|_| format!("{n} is too large")),
+        J::Num(n) => return Ok(V::Int(n)),
         J::Arr(items) => items.into_iter(),
     };
     let tag = match items.next() { Some(J::Str(t)) => t, _ => return Err("untagged data".into()) };
@@ -125,8 +128,7 @@ fn encode(v: &V, out: &mut String) -> Result<(), String> {
     match v {
         V::Null => out.push_str("null"),
         V::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        V::Int(n) => out.push_str(&n.to_string()),
-        V::Raw(n) => out.push_str(n),
+        V::Int(n) => out.push_str(n),
         V::Float(x) if x.is_finite() => out.push_str(&format!("{x:?}")),
         V::Float(_) => out.push_str("NaN"),         // the referee refuses it
         V::Str(s) => quote(s, out),
@@ -141,33 +143,37 @@ fn encode(v: &V, out: &mut String) -> Result<(), String> {
             out.push(']');
         }
         V::Err(_) => return Err("an Err inside a result is not plain data".into()),
+        V::Bad(why) => return Err((*why).into()),
     }
     Ok(())
 }
 
 // ------------------------------------------------------------ Rust types
 
+const TWO_NONES: &str = "None and Some(None), or Some(()), would both be None in Python";
 trait In: Clone { fn read(v: V) -> Result<Self, String>; }
 trait Out { fn out(&self) -> V; }
 
 macro_rules! whole { ($($t:ty)*) => { $(
     impl In for $t { fn read(v: V) -> Result<Self, String> { match v {
-        V::Int(n) => n.try_into().map_err(|_| format!("{n} does not fit {}", stringify!($t))), _ => Err(concat!("not a whole number for ", stringify!($t)).into()) } } }
-    impl Out for $t { fn out(&self) -> V { V::Raw(self.to_string()) } }
+        V::Int(n) => n.parse().map_err(|_| format!("{n} does not fit {}", stringify!($t))), _ => Err(concat!("not a whole number for ", stringify!($t)).into()) } } }
+    impl Out for $t { fn out(&self) -> V { V::Int(self.to_string()) } }
 )* } }
 whole!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
 
 impl In for f64 { fn read(v: V) -> Result<Self, String> { match v {
-    V::Float(x) => Ok(x), V::Int(n) if n.abs() <= 1 << 53 => Ok(n as f64), _ => Err("not an f64".into()) } } }
+    V::Float(x) => Ok(x), V::Int(n) if n.parse().is_ok_and(|n: i64| n.unsigned_abs() <= 1 << 53) => Ok(n.parse().unwrap()), _ => Err("not an f64".into()) } } }
 impl In for bool { fn read(v: V) -> Result<Self, String> { if let V::Bool(b) = v { Ok(b) } else { Err("not a bool".into()) } } }
 impl In for String { fn read(v: V) -> Result<Self, String> { if let V::Str(s) = v { Ok(s) } else { Err("not text".into()) } } }
 impl In for char { fn read(v: V) -> Result<Self, String> {
     let s = String::read(v)?;
     let mut c = s.chars();
     match (c.next(), c.next()) { (Some(c), None) => Ok(c), _ => Err("not one character".into()) } } }
-impl<T: In> In for Option<T> { fn read(v: V) -> Result<Self, String> { if let V::Null = v { Ok(None) } else { T::read(v).map(Some) } } }
+impl<T: In> In for Option<T> { fn read(v: V) -> Result<Self, String> { match v {
+    V::Null if T::read(V::Null).is_ok() => Err(TWO_NONES.into()), V::Null => Ok(None), v => T::read(v).map(Some) } } }
 impl<T: In> In for Vec<T> { fn read(v: V) -> Result<Self, String> { match v {
     V::Seq('l' | 't', x) => x.into_iter().map(T::read).collect(), _ => Err("not a list".into()) } } }
+impl<T: In> In for VecDeque<T> { fn read(v: V) -> Result<Self, String> { Vec::read(v).map(Self::from) } }
 impl<T: In, const N: usize> In for [T; N] { fn read(v: V) -> Result<Self, String> {
     Vec::<T>::read(v)?.try_into().map_err(|x: Vec<T>| format!("{} items instead of {N}", x.len())) } }
 
@@ -181,10 +187,14 @@ impl Out for () { fn out(&self) -> V { V::Null } }
 impl<T: Out + ?Sized> Out for &T { fn out(&self) -> V { (**self).out() } }
 impl<T: Out + ?Sized> Out for &mut T { fn out(&self) -> V { (**self).out() } }
 impl<T: Out + ?Sized> Out for Box<T> { fn out(&self) -> V { (**self).out() } }
+impl<T: Out + ?Sized> Out for Rc<T> { fn out(&self) -> V { (**self).out() } }
+impl<T: Out + ?Sized> Out for Arc<T> { fn out(&self) -> V { (**self).out() } }
+impl<T: Out + ToOwned + ?Sized> Out for Cow<'_, T> { fn out(&self) -> V { (**self).out() } }
+impl<T: Out> Out for VecDeque<T> { fn out(&self) -> V { V::Seq('l', self.iter().map(T::out).collect()) } }
 impl<T: Out> Out for [T] { fn out(&self) -> V { V::Seq('l', self.iter().map(T::out).collect()) } }
 impl<T: Out> Out for Vec<T> { fn out(&self) -> V { self[..].out() } }
 impl<T: Out, const N: usize> Out for [T; N] { fn out(&self) -> V { self[..].out() } }
-impl<T: Out> Out for Option<T> { fn out(&self) -> V { self.as_ref().map_or(V::Null, T::out) } }
+impl<T: Out> Out for Option<T> { fn out(&self) -> V { match self.as_ref().map(T::out) { None => V::Null, Some(V::Null) => V::Bad(TWO_NONES), Some(v) => v } } }
 impl<T: Out, E: std::fmt::Display> Out for Result<T, E> { fn out(&self) -> V { match self { Ok(x) => x.out(), Err(e) => V::Err(e.to_string()) } } }
 
 macro_rules! sets { ($($t:ident: $($b:path),*;)*) => { $(
@@ -208,7 +218,7 @@ macro_rules! by_value { ($([$($g:tt)*] $t:ty;)*) => { $(
     impl<'a, $($g)*> Arg<'a> for $t { type Own = $t; fn lend(own: &'a mut $t) -> $t { own.clone() } }
 )* } }
 by_value!([] i8; [] i16; [] i32; [] i64; [] i128; [] isize; [] u8; [] u16; [] u32; [] u64; [] u128; [] usize;
-    [] f64; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out, const N: usize] [T; N];
+    [] f64; [] bool; [] char; [] String; [T: In + Out] Option<T>; [T: In + Out] Vec<T>; [T: In + Out] VecDeque<T>; [T: In + Out, const N: usize] [T; N];
     [T: In + Out + Eq + Hash] HashSet<T>; [T: In + Out + Ord] BTreeSet<T>;
     [K: In + Out + Eq + Hash, X: In + Out] HashMap<K, X>; [K: In + Out + Ord, X: In + Out] BTreeMap<K, X>;
     [A: In + Out, B: In + Out] (A, B); [A: In + Out, B: In + Out, C: In + Out] (A, B, C););

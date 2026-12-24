@@ -24,6 +24,7 @@ everything in it then runs inside the jail, next to the submission. `referee.py`
 
 - `tools`: programs or folders outside `/usr` that the jail must show, and a command that finds each.
 - `sources`: the files `audit` makes small edits to.
+- `skip` (optional): a regular expression for what is not code, such as text and comments, so `audit` leaves it alone.
 - `errors`: the names `isa` accepts.
 - `rivals` (optional): endings that compete for one name. `a.ts` beside `a.js` is refused.
 - `reserves_memory` (optional): limit memory used, not reserved. For runtimes such as Node, Go and Java.
@@ -46,6 +47,8 @@ them), and optionally `promise`. Containers carry a tag:
 |---|---|
 | `["l", ...]` `["t", ...]` `["s", ...]` | list, tuple, set |
 | `["d", [key, value], ...]` | dict |
+| `["m", [key, value], ...]` | `sut.Map`: a dict that should arrive as a map type, where a language has two |
+| `["v"]` | JavaScript's `undefined` |
 | `["r", n]` | the `n`th container again, counting from 0 in the order they open |
 | `["u", code, ...]` | text holding half a surrogate pair |
 

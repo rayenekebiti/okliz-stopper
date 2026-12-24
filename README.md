@@ -67,15 +67,23 @@ A compiler or runtime that does not work in the sandbox is refused, and uses no 
 | Needs | Node 22.15 or later | `rustc` and a C linker (`cc`) |
 | `"intervals:merge"` means | `merge` exported by `src/intervals.ts` | `intervals::merge`, reached from `src/lib.rs` |
 | Errors, for `isa` | `RangeError`, `TypeError`, ... | `Err` (its `E` needs `Display`), `panic` |
-| Imports | relative files, no npm packages | the standard library, no crates |
+| Imports | relative files and `index` files, no npm packages | the standard library, no crates |
 | Not judged | types: Node removes them unchecked, so also run `tsc` | `Cargo.toml`, features; edition is 2024 |
 | Runs as | the source, in Node: a bundler's output may differ | a release build: overflow wraps |
 
 - JavaScript has one kind of number: `2.0` arrives as `2`, and whole numbers past 2**53 cannot be sent.
   Tuples arrive as lists. Async functions need `sut.promised("m:f", x)`.
+- A function that returns nothing gives `sut.undefined`, which is not `None` (that is `null`). A dict arrives
+  as an object, or as a `Map` if a key is not text; `sut.Map({"a": 1})` always arrives as a `Map`.
+- An error in the background, such as in a promise nobody awaits, fails the test if it happens before the
+  next answer. One from a timer that fires later is not seen.
 - Rust functions need the types of their arguments, so list them in the interface file, one per line:
-  `intervals:merge(&[[i64; 2]])`. A Rust tuple arrives as a tuple, an array or `Vec` as a list.
-- `audit` cannot parse these languages, so its edits to the code are cruder. Expect a few harmless survivors.
+  `intervals:merge(&[[i64; 2]])`. A Rust tuple arrives as a tuple, an array or `Vec` as a list. `None` and
+  `Some(None)` would look the same to a test, so the second is refused.
+- Cargo does not run, so `env!("CARGO_PKG_VERSION")` and files outside `--source-dir` do not exist.
+- Submissions in any language may have at most about 60 threads and processes at once.
+- `audit` cannot parse these languages, so its edits to the code are cruder. Expect a few harmless survivors,
+  and some mistakes that only a build or a load notices.
 
 **Never `import` agent code in a sealed test.** That puts it back inside the judge.
 

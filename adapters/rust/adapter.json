@@ -1,6 +1,8 @@
 {
   "tools": {"rust": "rustc --print sysroot"},
   "sources": [".rs"],
+  "reserves_memory": true,
+  "skip": "\"(?:\\\\[\\s\\S]|[^\"\\\\])*\"|'(?:\\\\[^']+|[^'\\\\])'|//[^\\n]*|/\\*[\\s\\S]*?\\*/",
   "errors": ["Err", "panic"],
   "interface": "one function per line with the types of its arguments, such as intervals:merge(&[[i64; 2]])"
 }

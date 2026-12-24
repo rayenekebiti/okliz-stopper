@@ -100,6 +100,23 @@ def test_audit_exposes_a_weak_suite_in_any_language(language, tmp_path):
     assert code == 1 and "SURVIVED intervals." in out and "UNNOTICED" in out
 
 
+MUTABLE = {
+    "typescript": ('''export * from "./n"; const u = "http://x 1" + (n > 3);
+class A { #n = 7; f() { return this.#n < 2; } } // a < b
+const t = 'it is 5' + "" /* 6 */; x[8] = 1.5;''', ["+", ">", "3", "7", "<", "2", "+", "8"]),
+    "rust": ('''#[inline] fn f<'a, 'b>(x: &'a [u8; 4], c: char) -> bool { c == '"' && x[0] < 9u8 } // a < b
+for i in 0..10 { g("1 + 1", 1.5, t.0, 100i64 - 2, '\\'') } /* 6 */ 1..=5''',
+             ["4", "==", "&&", "0", "<", "9", "0", "10", "100", "-", "2", "1", "5"]),
+}
+
+
+@pytest.mark.parametrize("language", MUTABLE)
+def test_audit_edits_code_but_not_text_or_comments(language):
+    code, expected = MUTABLE[language]
+    skip = json.loads((ROOT / "adapters" / language / "adapter.json").read_text())["skip"]
+    assert [what.split()[0] for _, what, _ in module.text_mutants(code, skip)] == expected
+
+
 CARELESS = "import pytest\ndef test(sut):\n    with pytest.raises(Exception): sut('m:f')\n"
 NOT_AN_ERROR = {
     "typescript": {
@@ -164,7 +181,7 @@ def test_javascript_values_arrive_as_they_were(tmp_path):
 
 @TS
 @pytest.mark.parametrize("body", [
-    "NaN", "Infinity", "[-Infinity]", "undefined", "[undefined]", "{a: undefined}", "[1, , 2]", "10n", "Symbol()", "() => 1",
+    "NaN", "Infinity", "[-Infinity]", "[1, , 2]", "10n", "Symbol()", "() => 1",
     "new Date(0)", "new (class A { x = 1 })()", "new (class extends Array {})(1, 2)", "Object.assign([1], {x: 2})",
     "{get x() { return 1 }}", "Object.defineProperty({}, 'x', {value: 1})", "new Set([1, true])", "new Map([[1, 'a'], [true, 'b']])", "new Map([[0, 1], [false, 1]])",
     "new Uint8Array(2)", "Object(1)", "/x/", "new Error('x')", "Promise.resolve(1)", "'x'.repeat(2e6)"])
@@ -239,11 +256,69 @@ export { P };""",
     assert call("m:sort", [3, 1, 2], how="args_after") == [[1, 2, 3]]
 
 
+@TS
+@pytest.mark.parametrize("body", ["void later()", "[1].forEach(later)", "process.nextTick(boom)", "queueMicrotask(boom)", "setImmediate(boom)"])
+def test_javascript_that_fails_in_the_background_does_not_pass(body, tmp_path):
+    """Node ends the whole program over this, right after the call returned the right answer."""
+    call = Jailed(tmp_path, "typescript", {"m.ts": f"""
+const boom = () => {{ throw new Error("lost"); }};
+const later = async () => {{ await 1; boom(); }};
+export const f = () => {{ {body}; return 1; }};"""})
+    with pytest.raises(module.SutCrash):
+        call("m:f")
+
+
+@TS
+def test_javascript_that_runs_out_of_room_has_not_checked_its_input(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": """
+export const text = () => { let s = "ab"; for (;;) s += s; };
+export const set = () => { const s = new Set<number>(); for (let i = 0; ; i++) s.add(i); };
+export const buffer = () => new ArrayBuffer(8e15);"""})
+    for name in ("text", "set", "buffer"):
+        with pytest.raises((module.SutError, module.SutCrash)) as e:
+            call(f"m:{name}")
+        assert isinstance(e.value, module.SutCrash) or not e.value.isa("RangeError"), name
+
+
+@TS
+def test_javascript_undefined_is_neither_none_nor_missing(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": """
+export const nothing = () => {}; export const inside = () => ({a: undefined, b: [undefined]});
+export const back = (x?: number) => [x === undefined, arguments_(x)]; const arguments_ = (x: any) => typeof x;"""})
+    nothing = module.Worker.undefined
+    assert call("m:nothing") is nothing and call("m:nothing") != None and not nothing      # noqa: E711
+    assert call("m:inside") == {"a": nothing, "b": [nothing]} and call("m:inside") != {"b": [nothing]}
+    assert call("m:back", nothing) == [True, "undefined"]
+
+
+@TS
+def test_javascript_maps_and_tuples(tmp_path):
+    call = Jailed(tmp_path, "typescript", {"m.ts": """
+export const kind = (...x: any[]) => x.map((v) => v instanceof Map ? "map" : typeof v);
+export const total = (x: Map<string, number>) => [...x.values()].reduce((a, b) => a + b, 0);
+export const bump = (x: number[][]) => { for (const p of x) p[0]++; };"""})
+    Map = module.Worker.Map
+    assert call("m:kind", {}, {"a": 1}, {1: 1}, Map(), Map(a=1), [Map()]) == ["object", "object", "map", "map", "map", "object"]
+    assert call("m:total", Map(a=1, b=2)) == 3 and call("m:total", Map()) == 0
+    pair = (1, 2)           # Python reuses equal tuples, which must not tie two JavaScript arrays together
+    assert call("m:bump", [pair, pair], how="args_after") == [[[2, 2], [2, 2]]]
+    row = [1, 2]            # a list used twice is one array, as in Python
+    assert call("m:bump", [row, row], how="args_after") == [[[3, 2], [3, 2]]]
+
+
+@TS
+def test_typescript_folders_load(tmp_path):
+    call = Jailed(tmp_path, "typescript", {
+        "m.ts": 'import { a } from "./util"; import { b } from "./lib"; export const f = () => [a, b];',
+        "util.ts": "export const a = 1;", "util/other.ts": "", "lib/index.ts": "export const b = 2;"})
+    assert call("m:f") == [1, 2]
+
+
 # ------------------------------------------------------------------ Rust: what arrives
 
 @RUST
 def test_rust_values_arrive_as_they_were(tmp_path):
-    types = {"ints": "Vec<i64>", "wide": "u64", "huge": "i128", "float": "f64", "text": "String", "maybe": "Option<Vec<bool>>",
+    types = {"ints": "Vec<i64>", "wide": "u64", "huge": "i128", "vast": "u128", "queue": "std::collections::VecDeque<i64>", "float": "f64", "text": "String", "maybe": "Option<Vec<bool>>",
              "pairs": "Vec<(i64, String)>", "map": "std::collections::HashMap<String, Vec<i64>>",
              "tree": "std::collections::BTreeMap<i64, f64>", "set": "std::collections::HashSet<i64>",
              "three": "[u8; 3]", "letter": "char", "nested": "Vec<Vec<Vec<i32>>>"}
@@ -262,6 +337,7 @@ pub mod deeper { pub fn f() -> i64 { 7 } }"""
     big = lambda: rng.randrange(-2**63, 2**63)
     many = lambda f: [f() for _ in range(rng.randrange(5))]
     makers = {"ints": lambda: many(big), "wide": lambda: rng.randrange(2**64), "huge": lambda: rng.randrange(-2**127, 2**127),
+              "vast": lambda: rng.randrange(2**128), "queue": lambda: many(big),
               "float": lambda: rng.uniform(-1, 1) * 10.0 ** rng.randrange(-300, 300), "text": text,
               "maybe": lambda: rng.choice([None, [], [True, False]]), "pairs": lambda: many(lambda: (big(), text())),
               "map": lambda: {text(): many(big) for _ in range(3)}, "tree": lambda: {big(): rng.random() for _ in range(3)},
@@ -278,7 +354,7 @@ pub mod deeper { pub fn f() -> i64 { 7 } }"""
     assert call("m:sort", [3, 1, 2], [1, 2], 5, how="args_after") == [[1, 2, 3], [2, 1], 6]
     assert call("m:none") is None and call("m:six", 1, 2, 3, 4, 5, 6) == 21
     assert call("m::deeper:f") == 7 and call("lib:top", True) is False
-    for target, bad in (("ints", [2**63]), ("ints", [1.0]), ("wide", -1), ("float", 2**53 + 1), ("text", "\ud800"), ("text", 1),
+    for target, bad in (("ints", [2**63]), ("ints", [1.0]), ("wide", -1), ("wide", 2**64), ("huge", 2**127), ("three", [1, 2, 256]), ("float", 2**53 + 1), ("text", "\ud800"), ("text", 1),
                         ("three", [1, 2]), ("letter", "ab"), ("ints", {1}), ("maybe", [0])):
         with pytest.raises(module.SutCrash):
             call(f"m:{target}", bad)
@@ -305,6 +381,34 @@ pub fn infinite() -> Vec<f64> { vec![f64::INFINITY] }"""}, "lib:refuse()\nlib:fi
     for name in ("inside", "nan", "infinite"):
         with pytest.raises(module.SutCrash):
             call(f"lib:{name}")
+
+
+@RUST
+def test_rust_nested_options_and_smart_pointers(tmp_path):
+    names = ("outer", "inner", "full", "unit", "no_unit", "shared", "cow")
+    call = Jailed(tmp_path, "rust", {"lib.rs": """
+use std::{borrow::Cow, rc::Rc, sync::Arc};
+pub fn outer() -> Option<Option<i64>> { None }
+pub fn inner() -> Option<Option<i64>> { Some(None) }
+pub fn full() -> Option<Option<i64>> { Some(Some(1)) }
+pub fn unit() -> Option<()> { Some(()) }
+pub fn no_unit() -> Option<()> { None }
+pub fn shared() -> (Rc<str>, Arc<Vec<i64>>) { ("a".into(), Arc::new(vec![1])) }
+pub fn cow() -> Vec<Cow<'static, str>> { vec!["a".into(), Cow::Owned("b".into())] }
+pub fn takes(x: Option<Option<i64>>) -> bool { x.is_none() }
+"""}, "".join(f"lib:{n}()\n" for n in names) + "lib:takes(Option<Option<i64>>)\n")
+    assert call("lib:outer") is None and call("lib:full") == 1 and call("lib:no_unit") is None
+    assert call("lib:shared") == ("a", [1]) and call("lib:cow") == ["a", "b"] and call("lib:takes", 1) is False
+    for name, *args in (("inner",), ("unit",), ("takes", None)):     # Python would see None for two different things
+        with pytest.raises(module.SutCrash, match="None"):
+            call(f"lib:{name}", *args)
+
+
+@RUST
+def test_rust_may_use_threads(tmp_path):
+    call = Jailed(tmp_path, "rust", {"lib.rs": """
+pub fn sum(n: u64) -> u64 { (0..n).map(|i| std::thread::spawn(move || { let v = vec![i; 100]; std::thread::sleep(std::time::Duration::from_millis(300)); v[7] })).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum() }"""}, "lib:sum(u64)\n")
+    assert call("lib:sum", 48) == 1128
 
 
 COMPILER = {

@@ -303,6 +303,30 @@ def test_audit_exposes_an_oracle_that_cannot_see_junk(repo, tmp_path):
     assert verify(seal(tmp_path / "v2"), repo)[0] == 1      # the example suite does notice
 
 
+@pytest.mark.parametrize("body,test,missed", [
+    # The tests never look at one of the possible answers, and audit used to say nothing about it.
+    ("return x > 1", "assert sut('m:f', 1) is False\n    for i in 2, 3, 4: sut('m:f', i)", "False instead of True"),
+    ("return None if x < 2 else [x]", "sut('m:f', 1); assert sut('m:f', 2) == [2]", "0 instead of None"),
+    ("return [] if x < 2 else [x]", "sut('m:f', 1); assert sut('m:f', 2) == [2]", "an item in an empty list"),
+    ("return x * 1e300", "sut('m:f', 2)", "1 too big"),
+])
+def test_audit_tries_every_kind_of_result(body, test, missed, tmp_path):
+    write(tmp_path / "t", {"test_t.py": f"def test(sut):\n    {test}\n"})
+    write(tmp_path / "good", {"src/m.py": f"def f(x): {body}\n"})
+    code, out, _ = referee("audit", "--vault", seal(tmp_path / "v", tests=tmp_path / "t"), "--good", tmp_path / "good")
+    assert code == 1 and f"UNNOTICED result of m:f: {missed}" in out
+
+
+def test_audit_gives_the_same_answer_twice(tmp_path):
+    """Random inputs of random sizes once made kinds of mistakes vanish from the count."""
+    write(tmp_path / "t", {"test_t.py": "def test(sut, rng):\n    for _ in range(3): sut('m:f', rng.randrange(1, 9))\n"})
+    write(tmp_path / "good", {"src/m.py": "def f(n): return [1] * n\n"})
+    vault = seal(tmp_path / "v", tests=tmp_path / "t")
+    for _ in range(4):
+        out = referee("audit", "--vault", vault, "--good", tmp_path / "good")[1]
+        assert "noticed 0/8 kinds" in out and "could not" not in out
+
+
 def test_audit_is_satisfied_by_the_example(vault):
     code, out, _ = referee("audit", "--vault", vault, "--good", EXAMPLE / "reference")
     assert code == 0 and "SURVIVED" not in out and "UNNOTICED" not in out

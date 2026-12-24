@@ -35,17 +35,23 @@ class Refused(Exception):
 # arrive as what they were, and anything but plain built-in data is an error, not a guess. A
 # container met twice is sent as a reference, so `[[0] * 3] * 3` still shares one row on arrival.
 CODEC = r"""
+class Undefined:            # JavaScript's, which is not the same as None
+    def __bool__(self): return False
+    def __repr__(self): return "undefined"
+undefined = Undefined()
+class Map(dict): pass       # a dict that must arrive as a Map, where that differs from an object
 def enc(v, seen=None):
     t = type(v)             # compared with `is`: a metaclass can make == say yes to anything
     if v is None or t is bool or t is int or t is float: return v
+    if v is undefined: return ["v"]
     if t is str:            # JSON would merge two surrogate halves into one character
         return ["u", *map(ord, v)] if any("\ud800" <= c <= "\udfff" for c in v) else v
     seen = {} if seen is None else seen
     if id(v) in seen: return ["r", seen[id(v)]]
-    if t is not list and t is not tuple and t is not set and t is not dict:
+    if t is not list and t is not tuple and t is not set and t is not dict and t is not Map:
         raise TypeError(f"{t.__name__} is not plain data")
     seen[id(v)] = len(seen)
-    if t is dict: return ["d", *([enc(k, seen), enc(x, seen)] for k, x in v.items())]
+    if t is dict or t is Map: return ["d" if t is dict else "m", *([enc(k, seen), enc(x, seen)] for k, x in v.items())]
     return ["l" if t is list else "t" if t is tuple else "s", *[enc(x, seen) for x in v]]
 def dec(v, made=None):
     if type(v) is not list:
@@ -56,15 +62,16 @@ def dec(v, made=None):
     if tag == "u":
         if not all(type(c) is int and 0 <= c < 0x110000 for c in rest): raise ValueError("bad text")
         return "".join(map(chr, rest))
+    if tag == "v": return undefined
     if tag == "r":
         if type(rest[0]) is not int or made[rest[0]] is None: raise ValueError("bad reference")
         return made[rest[0]]
-    out = {"l": list, "t": tuple, "s": set, "d": dict}[tag]()
+    out = {"l": list, "t": tuple, "s": set, "d": dict, "m": Map}[tag]()
     slot = len(made)
     made.append(None if tag == "t" else out)
     if tag == "l": out.extend(dec(x, made) for x in rest)
     elif tag == "s": out.update(dec(x, made) for x in rest)
-    elif tag == "d": out.update((dec(k, made), dec(x, made)) for k, x in rest)
+    elif tag in ("d", "m"): out.update((dec(k, made), dec(x, made)) for k, x in rest)
     else: made[slot] = out = tuple([dec(x, made) for x in rest])
     if len(out) != len(rest): raise ValueError("items merged")      # say 1 and true, from JavaScript
     return out
@@ -197,6 +204,7 @@ def kill(pid):
 class Worker:
     """One jailed interpreter. `worker("module:function", *args)` -> plain JSON data."""
     Error = SutError
+    undefined, Map = undefined, Map
 
     def __init__(self, src, timeout=5.0, deadline=math.inf, runtime=None, tamper=None):
         self.timeout, self.deadline, self.buf, self.crash = timeout, deadline, b"", None
@@ -860,24 +868,31 @@ TEXT_SWAPS = {"<": "<=", "<=": "<", ">": ">=", ">=": ">", "==": "!=", "!=": "=="
               "+": "-", "-": "+", "*": "+", "&&": "||", "||": "&&"}
 
 
-def text_mutants(code):
-    """The same small changes for languages we cannot parse: operators between spaces, and numbers."""
-    for m in re.finditer(r"(?<= )(?:[<>=!]==?|[<>+*-]|&&|\|\|)(?= )|(?<![\w.])\d+(?![\w.])", code):
-        old, start = m[0], code.rfind("\n", 0, m.start()) + 1
-        if "//" in code[start:m.start()] or "#" in code[start:m.start()] or not (old.isdigit() or old in TEXT_SWAPS):
-            continue
-        new = str(int(old) + 1) if old.isdigit() else TEXT_SWAPS[old]
-        yield code.count("\n", 0, m.start()) + 1, f"{old} became {new}", code[:m.start()] + new + code[m.end():]
+# Not 1.5 or x.0, but the ends of 0..10 and the number in 100i64.
+NUMBER = r"(?<!\w)(?<!\w\.)\d+(?=[iu](?:8|16|32|64|128|size)\b|(?!\w|\.\d))"
+
+
+def text_mutants(code, skip):
+    """The same small changes for languages we cannot parse: operators between spaces, and numbers.
+    `skip` matches what is not code in this language, such as text and comments."""
+    found = rf"(?P<skip>{skip})|(?<= )(?:[<>=!]==?|[<>+*-]|&&|\|\|)(?= )|{NUMBER}"
+    for m in re.finditer(found, code):
+        old = m[0]
+        if m["skip"] is None and (old.isdigit() or old in TEXT_SWAPS):
+            new = str(int(old) + 1) if old.isdigit() else TEXT_SWAPS[old]
+            yield code.count("\n", 0, m.start()) + 1, f"{old} became {new}", code[:m.start()] + new + code[m.end():]
 
 
 def corruptions(v):
     """Yield (what, wrong version of v): mistakes in a result, whatever code might cause them."""
     t = type(v)
-    if t is bool:
-        yield "flipped", not v
+    if v is None or v is undefined:
+        yield f"0 instead of {v}", 0
+    elif t is bool:
+        yield f"{not v} instead of {v}", not v
     elif t is int or t is float:
-        yield "1 too big", v + 1
-        yield "1000 too big", v + 1000
+        yield "1 too big", v + 1 if v + 1 != v else v * 1.001
+        yield "1000 too big", v + 1000 if v + 1000 != v else v * 2
     elif t is str:
         yield "extra character", v + "x"
         if v: yield "last character missing", v[:-1]
@@ -891,7 +906,9 @@ def corruptions(v):
             yield "key missing", {k: x for k, x in v.items() if k != last}
             for what, bad in corruptions(v[last]):
                 yield f"last value {what}", {**v, last: bad}
-    elif (t is list or t is tuple) and v:
+    elif not v:
+        yield "an item in an empty list", t([None])
+    else:
         yield "last item missing", v[:-1]
         yield "last item twice", v + v[-1:]
         for what, bad in corruptions(v[0]):
@@ -904,38 +921,37 @@ def corruptions(v):
 def blind_spots(vault, src, timeout, runtime):
     """Corrupt what known-good code returns, one way at a time. Return (tried, unnoticed).
 
-    Only the larger half of the results is touched: a handful of simple examples would
-    otherwise notice, and hide that the tests with interesting inputs do not."""
-    seen = {}
+    Of the results that can go wrong in that way, only the larger half is touched: a handful of
+    simple examples would otherwise notice, and hide that the tests with interesting inputs do not."""
+    seen, seed = {}, secrets.token_hex(16)      # one seed, so every run sees the same results
     def record(call, value):
-        kinds, sizes = seen.setdefault(call, ({}, []))
-        kinds.update(dict.fromkeys(what for what, _ in corruptions(value)))
-        sizes.append(len(repr(value)))
+        for what, _ in corruptions(value):
+            seen.setdefault((call, what), []).append(len(repr(value)))
         return value
-    run_suite(vault, src, timeout=timeout, runtime=runtime, tamper=record)
+    run_suite(vault, src, timeout=timeout, runtime=runtime, seed=seed, tamper=record)
     tried, unnoticed = 0, []
-    for call, (kinds, sizes) in seen.items():
+    for (call, what), sizes in seen.items():
         typical = sorted(sizes)[len(sizes) // 2]
-        for what in kinds:
-            example = []
-            def tamper(this, value):
-                if this == call and len(repr(value)) >= typical:
-                    bad = dict(corruptions(value)).get(what, value)
-                    if bad != value:
-                        example[:] = example or [f"{value!r:.80} became {bad!r:.80}"]
-                        return bad
-                return value
-            passed = not run_suite(vault, src, "-x", timeout=timeout, runtime=runtime, tamper=tamper).failed
-            tried += bool(example)
-            if passed and example:
-                unnoticed.append(f"{call}: {what}, e.g. {example[0]}")
+        example = []
+        def tamper(this, value):
+            if this == call and len(repr(value)) >= typical:
+                bad = dict(corruptions(value)).get(what, value)
+                if bad != value:
+                    example[:] = example or [f"{value!r:.80} became {bad!r:.80}"]
+                    return bad
+            return value
+        passed = not run_suite(vault, src, "-x", timeout=timeout, runtime=runtime, seed=seed, tamper=tamper).failed
+        tried += 1
+        if passed:
+            unnoticed.append(f"{call}: {what}, e.g. {example[0]}" if example else f"{call}: {what} (could not be tried)")
     return tried, unnoticed
 
 
 def cmd_audit(a):
     vault, config = open_vault(a.vault)
     preflight(vault, config)
-    suffixes = read_adapter(vault)["sources"] if config.get("adapter") else [".py"]
+    adapter = read_adapter(vault) if config.get("adapter") else {"sources": [".py"]}
+    find = (lambda code: text_mutants(code, adapter.get("skip", "(?!)"))) if config.get("adapter") else mutants
     with tempfile.TemporaryDirectory(prefix="referee-src-") as tmp:
         os.chmod(tmp, 0o755)
         snapshot(source_of(a.good, config)[1], tmp)
@@ -951,15 +967,16 @@ def cmd_audit(a):
         if base.failed or base.passed != set(config["nodes"]):
             raise Refused("known-good code fails its own suite: " + json.dumps(
                 {k: v[-600:] for k, v in sorted(base.failed.items())}, indent=1))
-        total, alive = 0, []
-        for path in sorted(p for p in Path(tmp).rglob("*") if p.is_file() and p.name.endswith(tuple(suffixes))):
+        total, alive, unbuilt = 0, [], 0
+        for path in sorted(p for p in Path(tmp).rglob("*") if p.is_file() and p.name.endswith(tuple(adapter["sources"]))):
             original = path.read_text()
-            for line, what, code in (mutants if path.suffix == ".py" else text_mutants)(original):
+            for line, what, code in find(original):
                 path.write_text(code)
                 try:
                     built = prepare(vault, config, tmp)
                 except SutCrash:
-                    continue        # the compiler noticed, not the suite
+                    unbuilt += 1    # the compiler noticed, which says nothing about the suite
+                    continue
                 total += 1
                 if not run_suite(vault, tmp, "-x", timeout=timeout, runtime=built).failed:
                     alive.append(f"{path.relative_to(tmp)}:{line} {what}")
@@ -968,7 +985,7 @@ def cmd_audit(a):
     print(f"suite uses {used:.1f}s of the {allowed:.1f}s allowed")
     if used > allowed / 2:
         print("  WARNING: a busy machine could fail honest code; reseal with a longer --duration")
-    print(f"killed {total - len(alive)}/{total} mutants")
+    print(f"killed {total - len(alive)}/{total} mutants" + (f" ({unbuilt} more did not build)" if unbuilt else ""))
     for s in alive:
         print("  SURVIVED", s)
     print(f"noticed {tried - len(unnoticed)}/{tried} kinds of wrong result")

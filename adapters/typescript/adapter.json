@@ -2,6 +2,7 @@
   "tools": {"node": "command -v node"},
   "sources": [".ts", ".mts", ".js", ".mjs"],
   "rivals": [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".node"],
+  "skip": "\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|//[^\\n]*|/\\*[\\s\\S]*?\\*/|\\b(?:import|export)\\s+\\*",
   "errors": ["Error", "RangeError", "TypeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"],
   "reserves_memory": true
 }
