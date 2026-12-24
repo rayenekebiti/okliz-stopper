@@ -9,6 +9,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # name: (code to remove, what is left, pytest -k filter for the tests that ought to notice)
 DEFENCES = {
+    "old receipts replaced": ('(body["attempt"] != newest, ', "(False, ", "newer_attempt"),
+    "audit corrupts results": ("tamper=tamper).failed", ").failed", "satisfied_by"),
+    "audit reports blind spots": ("return 1 if alive or unnoticed or not total", "return 1 if alive or not total", "cannot_see_junk"),
+    "audit spares simple results": ("typical = sorted(sizes)[len(sizes) // 2]", "typical = 0", "cannot_see_junk"),
     "links refused": ("if stat.S_ISLNK(os.lstat(name, dir_fd=dirfd).st_mode):", "if False:", "links or unjudged"),
     "compiled files refused": ("or name.endswith(UNJUDGEABLE)", "", "unjudged"),
     "caches refused": ("name in CACHES or ", "", "unjudged"),
@@ -69,7 +73,7 @@ DEFENCES = {
     "fresh keyring per jail": ("self.uid = (1 << 30) + secrets.randbits(29)", "self.uid = 1 << 30", "keyring"),
     "fresh user per jail": ("self.uid = (1 << 30) + secrets.randbits(29)", "self.uid = 1 << 30", "starve"),
     "fresh /tmp per jail": ('mount -t tmpfs -o size=16m,nosuid,nodev tmpfs "$R/tmp"', 'mkdir -p -m 1777 "${R%/*}/tmp"; mount --bind "${R%/*}/tmp" "$R/tmp"', "no_state"),
-    "fresh jail per test": ("        w = Worker(self.src, self.timeout, self.deadline)      #", "        w = self.w = getattr(self, 'w', None) or Worker(self.src, self.timeout, self.deadline)\n        yield w\n        return      #", "no_state"),
+    "fresh jail per test": ("        w = Worker(self.src, self.timeout, self.deadline, tamper=self.tamper)\n", "        w = self.w = getattr(self, 'w', None) or Worker(self.src, self.timeout, self.deadline)\n        yield w\n        return\n", "no_state"),
     "privileges cannot return": ("--no-new-privs ", "", "locked_down"),
     "capabilities dropped": ("--bounding-set=-all --inh-caps=-all ", "", "wall or sandboxed"),
     "groups dropped": ("--clear-groups ", "", "wall or sandboxed"),

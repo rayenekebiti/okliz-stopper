@@ -165,8 +165,9 @@ class Worker:
     """One jailed interpreter. `worker("module:function", *args)` -> plain JSON data."""
     Error = SutError
 
-    def __init__(self, src, timeout=5.0, deadline=math.inf, code=WORKER):
+    def __init__(self, src, timeout=5.0, deadline=math.inf, code=WORKER, tamper=None):
         self.timeout, self.deadline, self.buf, self.crash = timeout, deadline, b"", None
+        self.tamper = tamper    # only `audit` sets this
         # Only a backstop, in case the referee is killed: the deadline is what stops slow code.
         cpu = math.ceil(max(1, min(3600, deadline - time.monotonic()))) + 1
         # A fresh uid each time: per-user kernel state (keyrings, process quotas) cannot be shared.
@@ -192,7 +193,8 @@ class Worker:
         if self.crash:          # a late answer must not be taken for this call's
             raise self.crash
         try:
-            return self._ask(mode, target, args, kwargs)
+            value = self._ask(mode, target, args, kwargs)
+            return self.tamper(f"{mode} of {target}", value) if self.tamper else value
         except SutCrash as e:
             self.crash = e
             raise
@@ -369,15 +371,17 @@ def snapshot(src, dest, drop_caches=False):
 
 class Judge:
     """pytest plugin living in the trusted process."""
-    def __init__(self, src, seed, timeout, deadline):
+    def __init__(self, src, seed, timeout, deadline, tamper=None):
         self.src, self.seed, self.timeout, self.deadline = src, seed, timeout, deadline
+        self.tamper = tamper
         self.collected, self.passed, self.failed = [], set(), {}
 
     @pytest.fixture
     def sut(self):
         if time.monotonic() > self.deadline:
             raise SutCrash("out of time")
-        w = Worker(self.src, self.timeout, self.deadline)      # fresh per test: no state carries over
+        # Fresh per test, so no state carries over.
+        w = Worker(self.src, self.timeout, self.deadline, tamper=self.tamper)
         yield w
         w.close()
         if w.crash:             # fails the test even if it caught this, say with `raises(Exception)`
@@ -401,8 +405,8 @@ class Judge:
             self.passed.add(report.nodeid)
 
 
-def run_suite(vault, src, *extra, seed=None, timeout=5.0, deadline=math.inf):
-    judge = Judge(src, seed or secrets.token_hex(16), timeout, deadline)
+def run_suite(vault, src, *extra, seed=None, timeout=5.0, deadline=math.inf, tamper=None):
+    judge = Judge(src, seed or secrets.token_hex(16), timeout, deadline, tamper)
     for k in [k for k in os.environ if k.startswith(("PYTEST", "PYTHON"))]:
         del os.environ[k]
     os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
@@ -623,8 +627,12 @@ def cmd_check(a):
         return 1
     with tempfile.TemporaryDirectory() as tmp:
         digest = snapshot(source_of(a.repo, config)[1], tmp)
+        # Otherwise old code could be put back later, along with the pass it once got.
+        newest = len((vault / "attempts.jsonl").read_text().splitlines())
         for bad, why in ((body["verdict"] != "pass", "verdict is not a pass"),
-                             (body["source"] != digest, "code differs from the code that was judged")):
+                         (body["source"] != digest, "code differs from the code that was judged"),
+                         (body["attempt"] != newest, "a newer attempt has replaced this receipt; "
+                                                     "verify this code again")):
             if bad:
                 print(f"REJECT: {why}")
                 return 1
@@ -658,6 +666,68 @@ def mutants(code):
             yield node.lineno, what, ast.unparse(ast.fix_missing_locations(t))
 
 
+def corruptions(v):
+    """Yield (what, wrong version of v): mistakes in a result, whatever code might cause them."""
+    t = type(v)
+    if t is bool:
+        yield "flipped", not v
+    elif t is int or t is float:
+        yield "1 too big", v + 1
+        yield "1000 too big", v + 1000
+    elif t is str:
+        yield "extra character", v + "x"
+        if v: yield "last character missing", v[:-1]
+    elif t is set:
+        yield "extra item", v | {"junk"}
+        if v: yield "item missing", v - {min(v, key=repr)}
+    elif t is dict:
+        yield "extra key", {**v, "junk": None}
+        if v:
+            last = list(v)[-1]
+            yield "key missing", {k: x for k, x in v.items() if k != last}
+            for what, bad in corruptions(v[last]):
+                yield f"last value {what}", {**v, last: bad}
+    elif (t is list or t is tuple) and v:
+        yield "last item missing", v[:-1]
+        yield "last item twice", v + v[-1:]
+        for what, bad in corruptions(v[0]):
+            yield f"first item {what}", t([bad]) + v[1:]
+        for what, bad in corruptions(v[-1]):
+            yield f"last item {what}", v[:-1] + t([bad])
+            yield f"extra item, like the last but {what}", v + t([bad])
+
+
+def blind_spots(vault, src, timeout):
+    """Corrupt what known-good code returns, one way at a time. Return (tried, unnoticed).
+
+    Only the larger half of the results is touched: a handful of simple examples would
+    otherwise notice, and hide that the tests with interesting inputs do not."""
+    seen = {}
+    def record(call, value):
+        kinds, sizes = seen.setdefault(call, ({}, []))
+        kinds.update(dict.fromkeys(what for what, _ in corruptions(value)))
+        sizes.append(len(repr(value)))
+        return value
+    run_suite(vault, src, timeout=timeout, tamper=record)
+    tried, unnoticed = 0, []
+    for call, (kinds, sizes) in seen.items():
+        typical = sorted(sizes)[len(sizes) // 2]
+        for what in kinds:
+            example = []
+            def tamper(this, value):
+                if this == call and len(repr(value)) >= typical:
+                    bad = dict(corruptions(value)).get(what, value)
+                    if bad != value:
+                        example[:] = example or [f"{value!r:.80} became {bad!r:.80}"]
+                        return bad
+                return value
+            passed = not run_suite(vault, src, "-x", timeout=timeout, tamper=tamper).failed
+            tried += bool(example)
+            if passed and example:
+                unnoticed.append(f"{call}: {what}, e.g. {example[0]}")
+    return tried, unnoticed
+
+
 def cmd_audit(a):
     vault, config = open_vault(a.vault)
     preflight(vault)
@@ -679,13 +749,18 @@ def cmd_audit(a):
                 if not run_suite(vault, tmp, "-x", timeout=timeout).failed:
                     alive.append(f"{path.relative_to(tmp)}:{line} {what}")
             path.write_text(original)
+        tried, unnoticed = blind_spots(vault, tmp, timeout)
     print(f"suite uses {used:.1f}s of the {allowed:.1f}s allowed")
     if used > allowed / 2:
         print("  WARNING: a busy machine could fail honest code; reseal with a longer --duration")
     print(f"killed {total - len(alive)}/{total} mutants")
     for s in alive:
         print("  SURVIVED", s)
-    return 1 if alive or not total else 0
+    print(f"noticed {tried - len(unnoticed)}/{tried} kinds of wrong result")
+    for s in unnoticed:
+        print("  UNNOTICED", s)
+    print("(these are the mistakes audit thought of; a perfect score does not mean no others pass)")
+    return 1 if alive or unnoticed or not total else 0
 
 
 def main():

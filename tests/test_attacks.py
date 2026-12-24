@@ -273,6 +273,55 @@ def test_audit_exposes_a_weak_suite(tmp_path):
     assert code == 1 and "SURVIVED" in out
 
 
+BLIND_ORACLE = """
+def covered(intervals):
+    return {x for lo, hi in intervals for x in range(2 * lo, 2 * hi + 1)}
+def test_examples(sut):
+    assert sut("intervals:merge", [[1, 3], [2, 6], [8, 10]]) == [[1, 6], [8, 10]]
+    assert sut("intervals:merge", [[1, 2], [2, 3]]) == [[1, 3]]
+def test_random(sut, rng):
+    for _ in range(200):
+        given = [[lo, lo + rng.randrange(10)] for lo in rng.sample(range(-30, 30), rng.randrange(8))]
+        got = sut("intervals:merge", given)
+        assert covered(got) == covered(given)
+        assert all(a[1] < b[0] for a, b in zip(got, got[1:]))
+"""
+JUNK = GOOD.replace("return out", "if len(out) >= 3: out.append([99, 0])\n    return out")
+
+
+def test_audit_exposes_an_oracle_that_cannot_see_junk(repo, tmp_path):
+    """[99, 0] covers nothing, so this oracle misses it, though every code mutant is killed."""
+    blind = tmp_path / "blind"
+    blind.mkdir()
+    (blind / "test_b.py").write_text(BLIND_ORACLE)
+    vault = seal(tmp_path / "v", tests=blind)
+    code, out, _ = referee("audit", "--vault", vault, "--good", EXAMPLE / "reference")
+    assert code == 1 and "SURVIVED" not in out and "UNNOTICED result of intervals:merge: extra item" in out
+    assert JUNK != GOOD
+    write(repo, {"src/intervals.py": JUNK})
+    assert verify(vault, repo)[0] == 0                      # what the audit is warning about
+    assert verify(seal(tmp_path / "v2"), repo)[0] == 1      # the example suite does notice
+
+
+def test_audit_is_satisfied_by_the_example(vault):
+    code, out, _ = referee("audit", "--vault", vault, "--good", EXAMPLE / "reference")
+    assert code == 0 and "SURVIVED" not in out and "UNNOTICED" not in out
+    assert "noticed 0/" not in out      # it really did corrupt something
+
+
+def test_a_newer_attempt_replaces_older_receipts(repo, vault, tmp_path):
+    """Old code cannot be put back later along with the pass it once got."""
+    old = passing_receipt(vault, repo, tmp_path / "old.json")
+    assert check(vault, repo, old)[:2] == (0, "ACCEPT\n")
+    write(repo, {"src/intervals.py": GOOD + "# fixed\n"})
+    new = passing_receipt(vault, repo, tmp_path / "new.json")
+    assert check(vault, repo, new)[0] == 0
+    write(repo, {"src/intervals.py": GOOD})
+    code, out, _ = check(vault, repo, old)
+    assert code == 1 and "newer attempt" in out
+    assert check(vault, repo, passing_receipt(vault, repo, tmp_path / "again.json"))[0] == 0
+
+
 # ------------------------------------------------- round 1: code that changes after judging
 
 def plant_unchecked_pyc(src):

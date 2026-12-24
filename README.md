@@ -51,7 +51,14 @@ much it uses. Code or tests that run over are a fail, at the same moment as any 
 
 ## What it does not stop
 
-- **Weak tests.** Wrong code passes a suite that does not check for it. `audit` measures this.
+- **Weak tests.** Wrong code passes a suite that does not check for it. `audit` makes small edits to
+  known-good code, and corrupts the results it returns, then lists what the suite missed. It only tries
+  mistakes it knows about: anything it lists is a real gap or a harmless change, but a perfect score
+  does not mean the suite is good. Compare whole answers with an oracle, not just properties of them.
+- **Rollbacks that nothing has replaced.** `check` accepts only the newest attempt in a vault, so judging
+  a fix cancels the receipt of the code before it. If you find a bug that a pass missed, seal a new vault
+  with a test for it: that cancels every old receipt at once. Until one of these happens, the old pass
+  stands. It also means two submissions sharing a vault cancel each other: give each its own.
 - **Rare trapdoors.** Code that misbehaves on one unusual input passes, unless a test hits that input.
 - **An agent that wrote, or has seen, the sealed tests.** Keep them out of its repo and git history.
 - **Slow leaks.** Each verdict reveals pass or fail. `--max-attempts` limits this but does not

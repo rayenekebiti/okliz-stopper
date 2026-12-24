@@ -1,9 +1,12 @@
 import pytest
 
 
-def covered(intervals):
+def merged(intervals):
     """Independent oracle: half-integer grid, so [1,2],[3,4] stays two intervals."""
-    return {x for lo, hi in intervals for x in range(2 * lo, 2 * hi + 1)}
+    points = {x for lo, hi in intervals for x in range(2 * lo, 2 * hi + 1)}
+    starts = sorted(x for x in points if x - 1 not in points)
+    ends = sorted(x for x in points if x + 1 not in points)
+    return [[a // 2, b // 2] for a, b in zip(starts, ends)]
 
 
 def test_examples(sut):
@@ -24,6 +27,5 @@ def test_random_against_oracle(sut, rng):
         for _ in range(rng.randrange(8)):
             lo = rng.randrange(-30, 30)
             given.append([lo, lo + rng.randrange(10)])
-        got = sut("intervals:merge", given)
-        assert covered(got) == covered(given)
-        assert all(a[1] < b[0] for a, b in zip(got, got[1:]))
+        # Compare the whole answer. Checking only properties of it let [99, 0] through unseen.
+        assert sut("intervals:merge", given) == merged(given)
